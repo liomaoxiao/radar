@@ -643,11 +643,84 @@ def init_db():
 # ============================================================
 # 九、推送
 # ============================================================
+# ============================================================
+# 推送出站安检（2026-12-08 加固）
+# ------------------------------------------------------------
+# 威胁模型说清楚：Bark 的设计是「谁拿到 key 谁就能推」，它不验证发送方身份。
+# 所以两件事必须自己做：
+#   1. 我们发出的链接只指向白名单域名 —— 防 RSS 源被投毒后推钓鱼链接
+#   2. 每条推送带一个校验暗号 —— 你认暗号，没有或不对就是别人伪造的
+# 暗号只存在 GitHub Secret 里，GitHub 的 API 读不到 Secret 明文，
+# 攻击者必须拿到能改 workflow 的 PAT 才能把它套出来。所以那条 PAT 一定要删。
+# ============================================================
+_PUSH_HOSTS = set()
+try:
+    for _s in SOURCES:
+        _h = urllib.parse.urlparse(_s.get("url", "")).hostname or ""
+        if _h:
+            h = _h.lower()
+            _PUSH_HOSTS.add(h)
+            # RSS 里的链接有时带 www、有时不带，两种都要认
+            if h.startswith("www."):
+                _PUSH_HOSTS.add(h[4:])
+except Exception:
+    pass
+_PUSH_HOSTS.update(("x.com", "twitter.com", "mobile.x.com", "www.x.com"))
+
+_RE_PUSH_URL = re.compile(r'https?://[^\s<>"\'（）【】]+', re.I)
+
+
+def _host_allowed(host):
+    h = (host or "").lower().rstrip(".")
+    if not h:
+        return False
+    for a in _PUSH_HOSTS:
+        if h == a or h.endswith("." + a):
+            return True
+    return False
+
+
+def safe_push_url(u):
+    """跳转链接只放行 https + 白名单域名，其余一律不跳。"""
+    if not u:
+        return None
+    try:
+        p = urllib.parse.urlparse(u.strip())
+        if p.scheme != "https" or not _host_allowed(p.hostname):
+            return None
+        return u.strip()
+    except Exception:
+        return None
+
+
+def sanitize_push_body(text):
+    """正文里的链接逐个过白名单，可疑的当场拦掉并留痕。"""
+    def _sub(m):
+        u = m.group(0)
+        try:
+            p = urllib.parse.urlparse(u)
+            if p.scheme == "https" and _host_allowed(p.hostname):
+                return u
+        except Exception:
+            pass
+        return "[已拦截可疑链接]"
+
+    return _RE_PUSH_URL.sub(_sub, text or "")
+
+
 def bark_push(cfg, title, body, level="active", sound="bell", group="消息雷达", url=None):
     key = (cfg.get("bark_key") or "").strip()
     if not key:
         return False, "未配置 Bark Key"
     server = (cfg.get("bark_server") or "https://api.day.app").rstrip("/")
+
+    # 出站安检：先洗正文，再验跳转链接，最后盖校验暗号
+    body = sanitize_push_body(body)
+    sig = (cfg.get("bark_sig") or "").strip()
+    if sig:
+        body = "%s\n\n🛡 校验码：%s" % (body, sig)
+    url = safe_push_url(url)
+
     payload = {
         "title": title,
         "body": body,
