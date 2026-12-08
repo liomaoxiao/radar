@@ -1,4 +1,5 @@
-# 一次性测试：从 GitHub 的机器直接往手机推一条，验证最后一段链路。
+# 一键测试：从 GitHub 的机器直接往手机推一条，验证最后一段链路。
+# 用法：仓库 → Actions → 左边「推送测试」→ Run workflow
 
 name: 推送测试
 
@@ -18,21 +19,27 @@ jobs:
           BARK_KEY: ${{ secrets.BARK_KEY }}
         run: |
           python3 - <<'PY'
-          import os, json, urllib.request, urllib.parse, time
+          import os, urllib.request, urllib.parse
+          from datetime import datetime, timezone, timedelta
+
           key = (os.environ.get("BARK_KEY") or "").strip()
           print("密钥长度:", len(key))
           if not key:
               print("!! 没拿到密钥")
               raise SystemExit(1)
 
-          title = "🔧 云端推送测试"
-          body = ("这条是从 GitHub 的免费机器发出来的。\n"
-                  "看到它 = 云端 → 你手机 这段通了。\n"
-                  "时间：%s（北京）" % time.strftime("%H:%M:%S", time.localtime(time.time() + 8 * 3600)))
-          q = urllib.parse.urlencode({"level": "active", "sound": "bell",
-                                      "group": "消息雷达"})
+          bjt = datetime.now(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+          title = "✅ 雷达测试 · 云端到手机"
+          body = ("这是一条【测试消息】，不是行情提醒。\n"
+                  "看到它 = GitHub 云端 → 你手机 这段通了。\n"
+                  "现在雷达每 5 分钟自己跑一轮，有够格的消息才吵你。\n"
+                  "时间：%s（北京）" % bjt)
+
+          q = urllib.parse.urlencode({
+              "level": "active", "sound": "bell", "group": "消息雷达"})
           url = "https://api.day.app/%s/%s/%s?%s" % (
               key, urllib.parse.quote(title), urllib.parse.quote(body), q)
+
           try:
               with urllib.request.urlopen(urllib.request.Request(
                       url, headers={"User-Agent": "radar-cloud"}), timeout=25) as r:
@@ -40,7 +47,9 @@ jobs:
                   print("HTTP", r.status)
                   print("返回:", txt[:300])
                   ok = '"code":200' in txt or '"code": 200' in txt
-                  print("判定:", "成功" if ok else "接口有响应但可能没送出去")
+                  print("判定:", "推送成功" if ok else "接口有响应但可能没送达")
+                  if not ok:
+                      raise SystemExit(1)
           except Exception as e:
               print("失败:", type(e).__name__, str(e)[:200])
               raise SystemExit(1)
