@@ -1,6 +1,6 @@
 name: 消息雷达
 
-# 什么时候跑  重新登记 1796704589
+# 什么时候跑
 on:
   schedule:
     # 每 5 分钟一次（GitHub 允许的最短间隔）。
@@ -95,3 +95,38 @@ jobs:
             git commit -m "keepalive $(date -u +%Y-%m-%d)" || true
             git push || echo "::warning::保活 push 失败，检查 Settings → Actions → General 的 Workflow permissions"
           fi
+
+      # ---------- 接力：安排下一轮 ----------
+      # 这个账号的 schedule 事件完全不触发（连新建的空仓库实测也是 0 次），
+      # 但 push 事件实测是好的。所以每轮跑完自己推一个标记文件，
+      # 由 push 触发下一轮，形成不依赖 GitHub 闹钟的接力链。
+      # 用的是「部署密钥」：只对这个仓库有写权限，且永不过期。
+      - name: 接力（安排下一轮）
+        if: always()
+        env:
+          RELAY_KEY: ${{ secrets.RELAY_SSH_KEY }}
+        run: |
+          if [ -z "$RELAY_KEY" ]; then
+            echo "没有部署密钥，接力关闭"
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$RELAY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git config user.name  "radar-relay"
+          git config user.email "radar-relay@users.noreply.github.com"
+          git remote set-url origin git@github.com:liomaoxiao/radar.git
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .relay
+          git add .relay
+          git commit -m "relay $(date -u +%H:%M:%SZ)" || true
+          if git push origin HEAD:main; then
+            echo "接力成功：已安排下一轮"
+          else
+            echo "::warning::接力 push 失败，链条会停，需要人工点一次 Run workflow"
+          fi
+
+      # 占住 runner，把节奏压到约 5 分钟一轮，避免无限空转刷屏
+      - name: 控制节奏（约 5 分钟一轮）
+        if: always()
+        run: sleep 240
