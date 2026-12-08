@@ -105,6 +105,7 @@ jobs:
         if: always()
         env:
           RELAY_KEY: ${{ secrets.RELAY_SSH_KEY }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
         run: |
           if [ -z "$RELAY_KEY" ]; then
             echo "没有部署密钥，接力关闭"
@@ -120,10 +121,28 @@ jobs:
           date -u +"%Y-%m-%dT%H:%M:%SZ" > .relay
           git add .relay
           git commit -m "relay $(date -u +%H:%M:%SZ)" || true
-          if git push origin HEAD:main; then
-            echo "接力成功：已安排下一轮"
-          else
-            echo "::warning::接力 push 失败，链条会停，需要人工点一次 Run workflow"
+          ok=0
+          # 偶发的 SSH / 网络抖动不该把链条掐断：重试 3 次
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "接力成功：已安排下一轮"
+              ok=1
+              break
+            fi
+            echo "第 $i 次接力失败，10 秒后重试"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::warning::接力 push 连续 3 次失败，链条会停"
+            # 链断了不再静默：直接推手机，告诉他一键重启的入口。
+            # 用 shell 变量拼 URL，日志里只会显示 $BARK_KEY 字面量，不会泄露。
+            if [ -n "$BARK_KEY" ]; then
+              curl -sS -m 15 -o /dev/null -X POST \
+                "https://api.day.app/$BARK_KEY" \
+                -H 'Content-Type: application/json' \
+                -d '{"title":"⚠️ 雷达链断了","body":"接力提交连续 3 次失败，自动轮次已停。到 GitHub → Actions → 消息雷达 → Run workflow 点一下就能恢复。","group":"消息雷达","level":"timeSensitive","sound":"bell"}' \
+                || echo "断链告警也没发出去"
+            fi
           fi
 
       # 占住 runner，把节奏压到约 5 分钟一轮，避免无限空转刷屏
