@@ -71,6 +71,40 @@ MAX_PUSH_PER_ROUND = 3      # 一轮最多推几条，防止刷屏
 
 
 # ============================================================
+# 特别关注：熬鹰资本（X @thankUcrypto）
+# ------------------------------------------------------------
+# 跟「大V」板块的区别：大V是分数够才推，这里是「只要他发就推」。
+#
+# 为什么用推文 ID 比大小来判新旧，而不是看时间戳：
+#   X 的推文 ID 是雪花 ID，数值随时间单调递增，跟置顶、编辑、时区都无关。
+#   实测他主页第一条是 8 月的置顶帖（ID 2091…），比最新推（2130…）小一截，
+#   若按「这轮没见过就推」，置顶帖每次页面变动都会被当成新推；
+#   比大小则天然排除，而且 jina 只给相对时间（24m / 15h），本来就不精确。
+# ============================================================
+VIP_HANDLE = "thankUcrypto"
+VIP_NAME = "熬鹰资本"
+VIP_MAX_PUSH = 5          # 单轮上限，防缓存异常把手机刷爆（正常一轮 0~1 条）
+
+_RE_VIP_NOISE = re.compile(
+    r"\b(Show more|View media|Pinned|Translate|Show this thread)\b", re.I)
+# 末尾那串 "257 50 966 2.1M" 是点赞/回复/转发/曝光数，不是正文
+_RE_VIP_TAIL = re.compile(
+    r"\s+\d[\d,.]*[KMB]?(?:\s+\d[\d,.]*[KMB]?)+\s*$")
+# 整条只剩互动数字 = 纯图/纯视频推文，正文为空
+_RE_VIP_ALLNUM = re.compile(r"^(?:\d[\d,.]*[KMB]?\s*)+$")
+
+
+def vip_clean(t, limit=420):
+    """阅读代理会把 Show more、图片链接文字、末尾互动数字一起塞进正文，这里洗掉。"""
+    t = _RE_VIP_NOISE.sub("", t or "")
+    t = re.sub(r"\s+", " ", t).strip()
+    if _RE_VIP_ALLNUM.match(t):
+        return ""
+    t = _RE_VIP_TAIL.sub("", t).strip()
+    return t[:limit]
+
+
+# ============================================================
 # 日志脱敏
 # 仓库是公开的 —— Actions 日志全世界都能看。
 # 万一某条异常信息把推送密钥带进日志，等于把钥匙挂在门口。
@@ -469,6 +503,91 @@ def kol_round(st):
     return pushed
 
 
+def vip_round(st):
+    """熬鹰资本：每发一条新推就直接推手机，不看分数、不筛内容、不设冷却。"""
+    posts, why = [], ""
+    # GitHub 在美国，x.com 直连必回 403 —— 直接走阅读代理，省掉一次 15 秒超时。
+    try:
+        posts = jina_posts(VIP_HANDLE)
+    except Exception as e:
+        why = "阅读代理 " + str(e)[:70]
+    if not posts and CFG["proxy"].lower() not in ("", "off"):
+        # 只有本机联调（配了代理）才值得再试直连；云端不浪费这一趟
+        try:
+            if KOL:
+                posts = KOL.parse_tweets(
+                    KOL.fetch_profile_html(VIP_HANDLE, timeout=15, retries=1))
+        except Exception as e2:
+            why += "；直连 " + str(e2)[:45]
+    if not posts:
+        print("  [特别关注] 本轮没抓到推文：%s" % (why[:130] or "页面没有推文条目"))
+        return 0
+    print("  [特别关注] @%s 抓到 %d 条" % (VIP_HANDLE, len(posts)))
+
+    # 记进全局去重表：普通大V板块就别把同一条再按分数推一遍了
+    seen = set(st["kol_seen"])
+    ids = []
+    for p in posts:
+        tid = str(p["id"])
+        if tid not in seen:
+            seen.add(tid)
+            st["kol_seen"].append(tid)
+        try:
+            ids.append((int(tid), p))
+        except (ValueError, TypeError):
+            continue
+    if not ids:
+        return 0
+    ids.sort(key=lambda x: x[0])          # 旧的先推，顺序不会倒
+    top = ids[-1][0]
+
+    # 第一次接入：只建基线，不把主页上现存的旧推一口气全推出来。
+    # 顺便发一条确认，手机上立刻能看见「已经盯上了」。
+    if not st.get("vip_ready"):
+        st["vip_max_id"] = str(top)
+        st["vip_ready"] = True
+        okk, msg = R.bark_push(
+            CFG, "✅ 已开始盯 %s" % VIP_NAME,
+            "X @%s 已接入消息雷达。\n"
+            "从现在起他每发一条新推，都会直接推到你手机 —— "
+            "不看分数、不筛内容、不管是不是闲聊。\n"
+            "（已有的旧推不补发）" % VIP_HANDLE,
+            "active", "bell", VIP_NAME, None)
+        print("  [特别关注] 基线已建，最新推文 ID %d；确认通知 -> %s"
+              % (top, "成功" if okk else "失败 " + str(msg)[:50]))
+        return 1 if okk else 0
+
+    base = int(st.get("vip_max_id") or 0)
+    pushed = 0
+    for iid, p in ids:
+        if iid <= base:
+            continue                       # 旧推 / 置顶帖，跳过
+        if pushed >= VIP_MAX_PUSH:
+            break                          # 剩下的留给下一轮，不丢
+        text = vip_clean(p.get("text", ""))
+        if not text:
+            text = "（这条只有图片或视频，点开看）"
+        ts = p.get("ts") or 0
+        when = (datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%m-%d %H:%M")
+                if ts else "刚刚")
+        kind = "转推" if p.get("is_rt") else "新推"
+        body = "%s\n\n🕐 %s · 点通知打开原推" % (text, when)
+        url = (KOL.tweet_url(VIP_HANDLE, str(iid)) if KOL else
+               "https://x.com/%s/status/%s" % (VIP_HANDLE, iid))
+        okk, msg = R.bark_push(CFG, "🦅 %s · %s" % (VIP_NAME, kind),
+                               body, "timeSensitive", "bell", VIP_NAME, url)
+        print("  [特别关注] 推文 %d -> %s"
+              % (iid, "成功" if okk else "失败 " + str(msg)[:50]))
+        if not okk:
+            # 失败就不推进水位，下一轮从这条开始重试 —— 宁可晚到，不漏
+            break
+        pushed += 1
+        base = iid                         # 只按「成功推过的」推进水位
+
+    st["vip_max_id"] = str(base)
+    return pushed
+
+
 # ============================================================
 # 三、日历：T-24h / T-2h / T-15m
 # ============================================================
@@ -550,7 +669,8 @@ def main():
     print("=" * 56)
 
     total = 0
-    for name, fn in (("日历", cal_round), ("新闻", news_round), ("大V", kol_round)):
+    for name, fn in (("日历", cal_round), ("新闻", news_round),
+                     ("大V", kol_round), ("特别关注", vip_round)):
         try:
             total += fn(st) or 0
         except Exception:
