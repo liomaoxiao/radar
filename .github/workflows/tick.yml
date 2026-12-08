@@ -1,0 +1,31 @@
+# 探针 —— 只干一件事：证明 GitHub 的定时器到底会不会启动。
+#
+# 为什么要有这个文件：
+#   主工作流 radar.yml 配好之后，建库近一小时、四个时间点全部没触发，
+#   完全查不出是「GitHub 不跑定时」还是「radar.yml 本身有问题」。
+#   这个文件故意写得极简（不装 Python、不读缓存、不碰网络），
+#   每 5 分钟被叫起来打印一行时间。它要是跑了，说明定时器是好的；
+#   它也不跑，说明问题在 GitHub 那边，换工作流没用。
+#
+# 用完之后可以删掉，删了不影响主工作流。
+
+name: 探针
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: 我就是起床打个卡
+        run: |
+          echo "探针被触发了：$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "触发方式：${{ github.event_name }}"
+          echo "这个工作流不抓任何东西，只为证明定时器活着。"
