@@ -84,6 +84,8 @@ MAX_PUSH_PER_ROUND = 3      # 一轮最多推几条，防止刷屏
 VIP_HANDLE = "thankUcrypto"
 VIP_NAME = "熬鹰资本"
 VIP_MAX_PUSH = 5          # 单轮上限，防缓存异常把手机刷爆（正常一轮 0~1 条）
+VIP_FAIL_ROUNDS = 12      # 连续 12 轮（约 50 分钟）抓不到推文 → 推一条断线提醒
+VIP_FAIL_COOLDOWN = 6 * 3600   # 同一个故障 6 小时内只提醒一次，不刷屏
 
 _RE_VIP_NOISE = re.compile(
     r"\b(Show more|View media|Pinned|Translate|Show this thread)\b", re.I)
@@ -151,6 +153,9 @@ def load_state():
     s.setdefault("cal_done", [])
     s.setdefault("baseline", False)
     s.setdefault("runs", 0)
+    s.setdefault("vip_fail", 0)        # 连续抓不到推文的轮数
+    s.setdefault("vip_alert_at", 0)    # 上次断线提醒时间
+    s.setdefault("vip_last_ok", 0)     # 上次成功抓到推文的时间
     return s
 
 
@@ -554,6 +559,40 @@ def kol_round(st):
     return pushed
 
 
+def vip_down_alert(st):
+    """
+    阅读通道连续多轮抓不到推文时，主动推一条提醒。
+
+    为什么必须有：手机上「他没发推」和「X 通道被挡了」长得一模一样，
+    不提醒就只能干等，还以为工具坏没坏都分不清。
+    水位（vip_max_id）此时不动，通道一恢复，这期间的推文会自动补上。
+    """
+    st["vip_fail"] = int(st.get("vip_fail", 0)) + 1
+    n = st["vip_fail"]
+    now = int(time.time())
+    if n < VIP_FAIL_ROUNDS:
+        return 0
+    if now - int(st.get("vip_alert_at", 0) or 0) < VIP_FAIL_COOLDOWN:
+        return 0
+    mins = int(n * 4.3)          # 一轮约 4.3 分钟，只用于给用户一个大概体感
+    okk, msg = R.bark_push(
+        CFG,
+        "⚠️ 熬鹰通道可能断了",
+        "连续 %d 轮（约 %d 分钟）没抓到 @%s 的推文。\n"
+        "雷达本身还在按点跑，多半是 X 的免登录阅读通道被挡。\n\n"
+        "这期间他发的新推不会丢：水位没动，通道一恢复就会补推。\n"
+        "想看细节：GitHub → Actions → 通道体检 → Run workflow。\n"
+        "（同一故障 6 小时内只提醒这一次）" % (n, mins, VIP_HANDLE),
+        "active", "bell", VIP_NAME, None)
+    print("  [特别关注] 断线提醒 -> %s" % ("成功" if okk else "失败 " + str(msg)[:50]))
+    if okk:
+        st["vip_alert_at"] = now
+        return 1
+    # 连 Bark 也挂了：一小时后再试，别每 5 分钟打一次接口
+    st["vip_alert_at"] = now - VIP_FAIL_COOLDOWN + 3600
+    return 0
+
+
 def vip_round(st):
     """熬鹰资本：每发一条新推就直接推手机，不看分数、不筛内容、不设冷却。"""
     posts, why, diag = [], "", ""
@@ -574,7 +613,9 @@ def vip_round(st):
             why += "；直连 " + str(e2)[:45]
     if not posts:
         print("  [特别关注] 本轮没抓到推文：%s" % (why[:130] or "所有入口都没吐出推文"))
-        return 0
+        return vip_down_alert(st)
+    st["vip_fail"] = 0                 # 通道正常，失败计数清零
+    st["vip_last_ok"] = int(time.time())
     print("  [特别关注] @%s 抓到 %d 条（%s）"
           % (VIP_HANDLE, len(posts), diag[-160:]))
 
