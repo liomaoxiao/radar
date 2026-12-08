@@ -1,0 +1,422 @@
+# -*- coding: utf-8 -*-
+"""
+消息雷达 · GitHub Actions 版
+
+和电脑上那版的关系：
+  · 抓取、打分、聚类、日历 —— 全部复用 消息雷达.py 里现成的函数，逻辑一模一样
+  · 重写的只有「运行外壳」：不常驻、不开网页，跑一轮就退出
+  · 去重状态存在 state.json，由 workflow 提交回仓库
+
+GitHub 的服务器在美国，所以：
+  · 币安 API 拿不到（美国 IP 被 451 拒绝）→ 价格监控在云端不启用
+  · Coinbase / 各家 RSS / X 都正常
+"""
+import os
+import sys
+import json
+import time
+import importlib
+import traceback
+from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+# 核心模块在云端用英文文件名（radar_core.py），
+# 避免中文文件名在 GitHub / Ubuntu 上引起编码问题。
+# 本地那份 消息雷达.py 内容完全一致，改任意一份都请同步另一份。
+try:
+    R = importlib.import_module("radar_core")
+except Exception:
+    R = importlib.import_module("消息雷达")
+
+try:
+    KOL = importlib.import_module("kol")
+except Exception as _e:
+    KOL = None
+    print("[warn] kol 模块没加载上：%s" % _e)
+
+BJT = timezone(timedelta(hours=8))
+STATE_PATH = os.path.join(HERE, "state.json")
+
+MAX_NEWS_SEEN = 1200      # 记住最近多少条新闻指纹
+MAX_KOL_SEEN = 800        # 记住最近多少条推文 id
+
+
+def env_int(key, default):
+    try:
+        return int(os.environ.get(key, default))
+    except Exception:
+        return default
+
+
+CFG = {
+    # 云端不设这个变量 → 直连；本地联调时设成 http://127.0.0.1:7897
+    "proxy": (os.environ.get("RADAR_PROXY") or "off").strip(),
+    "bark_key": (os.environ.get("BARK_KEY") or "").strip(),
+    "bark_server": "https://api.day.app",
+    "push_enabled": True,
+    "push_min_score": env_int("PUSH_MIN", 55),
+    "push_critical_score": env_int("PUSH_CRIT", 75),
+    "kol_push_min": env_int("KOL_MIN", 60),
+}
+
+MAX_PUSH_PER_ROUND = 3      # 一轮最多推几条，防止刷屏
+
+
+# ============================================================
+# 状态读写
+# ============================================================
+def load_state():
+    s = {}
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            s = json.load(f) or {}
+    except Exception:
+        s = {}
+    s.setdefault("news_seen", [])
+    s.setdefault("kol_seen", [])
+    s.setdefault("cal_done", [])
+    s.setdefault("baseline", False)
+    s.setdefault("runs", 0)
+    return s
+
+
+def save_state(s):
+    # 裁剪历史，避免文件越滚越大
+    if len(s["news_seen"]) > MAX_NEWS_SEEN:
+        s["news_seen"] = s["news_seen"][-MAX_NEWS_SEEN:]
+    if len(s["kol_seen"]) > MAX_KOL_SEEN:
+        s["kol_seen"] = s["kol_seen"][-MAX_KOL_SEEN:]
+    if len(s["cal_done"]) > 400:
+        s["cal_done"] = s["cal_done"][-400:]
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1)
+
+
+# ============================================================
+# 一、新闻：并发抓 9 个源 → 聚类 → 打分 → 推送
+# ============================================================
+def fetch_sources():
+    res = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {ex.submit(R.fetch, s["url"], CFG): s for s in R.SOURCES}
+        for f in as_completed(futs):
+            s = futs[f]
+            try:
+                data = f.result()
+            except Exception:
+                data = None
+            res[s["id"]] = {
+                "src": s,
+                "ok": bool(data),
+                "items": R.parse_rss(data, s) if data else [],
+            }
+    return res
+
+
+def build_events(fetched, seen):
+    """把抓到的条目聚成事件，打分。返回未推送过的事件列表。"""
+    all_items = []
+    for sid, r in fetched.items():
+        for it in r["items"]:
+            title = it.get("title") or ""
+            if len(title) < 8:
+                continue
+            it["src"] = r["src"]["name"]
+            it["src_id"] = sid
+            it["src_weight"] = r["src"]["weight"]
+            it["_toks"] = R.tokenize(title)
+            it["_ents"] = R.entities(title)
+            it["_fp"] = R.fingerprint(title)
+            if it.get("pub"):
+                age = (datetime.now(timezone.utc) - it["pub"]).total_seconds()
+                # GitHub 每 15 分钟跑一次，12 小时的窗口足够，且不会捞进旧闻
+                if age > 12 * 3600:
+                    continue
+            all_items.append(it)
+
+    clusters = R.cluster_items(all_items)
+    out = []
+    for c in clusters:
+        its = sorted(c["items"], key=lambda x: -x["src_weight"])
+        lead = its[0]
+        fp = lead["_fp"]
+        if fp in seen:
+            continue
+
+        srcs = []
+        for x in its:
+            if x["src"] not in srcs:
+                srcs.append(x["src"])
+        nsrc = len(srcs)
+
+        # 分数用最高权重源的代表标题算，方向修正要看全部标题
+        a = R.analyze(lead["title"])
+        for x in its[1:]:
+            extra = R.analyze(x["title"])
+            for ov in extra["overrides"]:
+                if ov["adj"]:
+                    a["dir_raw"] += ov["adj"]
+                a["overrides"].append(ov)
+
+        score = R.final_score(max(x["src_weight"] for x in its),
+                              a["score_raw"], nsrc)
+        dlabel, dclass = R.direction_label(a["dir_raw"], nsrc, score)
+
+        theme = ""
+        if a["hits"]:
+            theme = sorted(a["hits"], key=lambda h: -h["w"])[0]["cat"]
+
+        out.append({
+            "fp": fp,
+            "title": lead["title"],
+            "score": score,
+            "dir": dlabel,
+            "dir_class": dclass,
+            "srcs": srcs,
+            "nsrc": nsrc,
+            "hits": a["hits"],
+            "theme": theme,
+            "link": lead["link"],
+            "urgent": a["urgent"],
+            "pub": (lead["pub"].astimezone(BJT).strftime("%m-%d %H:%M")
+                    if lead.get("pub") else ""),
+        })
+
+    out.sort(key=lambda x: (-x["score"], -x["nsrc"]))
+    return out
+
+
+def news_round(st):
+    seen = set(st["news_seen"])
+    fetched = fetch_sources()
+    ok = sum(1 for r in fetched.values() if r["ok"])
+    total = len(fetched)
+    print("  新闻源：%d/%d 抓取成功" % (ok, total))
+
+    evs = build_events(fetched, seen)
+
+    # 不管推不推，都记为已见 —— 否则下一轮同一条还会来
+    for ev in evs:
+        if ev["fp"] not in st["news_seen"]:
+            st["news_seen"].append(ev["fp"])
+
+    if not st["baseline"]:
+        print("  首轮建基线，不推送（本次记录 %d 条）" % len(evs))
+        return 0
+
+    pushed = 0
+    for ev in evs:
+        if pushed >= MAX_PUSH_PER_ROUND:
+            break
+        if ev["score"] < CFG["push_min_score"]:
+            continue
+        if ev["score"] >= CFG["push_critical_score"]:
+            level, sound = "critical", "alarm"
+        else:
+            level, sound = "timeSensitive", "bell"
+
+        icon = {"偏空": "🔴", "偏多": "🟢"}.get(ev["dir"], "⚪")
+        head = "%s %d分 · %s · %d 家验证" % (icon, ev["score"], ev["dir"], ev["nsrc"])
+
+        lines = [ev["title"]]
+        if ev["nsrc"] > 1:
+            lines.append("")
+            lines.append("来源：" + "、".join(ev["srcs"][:5]))
+        if ev["hits"]:
+            hits = "、".join("%s+%d" % (h["cat"], h["w"])
+                            for h in sorted(ev["hits"], key=lambda x: -x["w"])[:3])
+            lines.append("命中：" + hits)
+        if ev["pub"]:
+            lines.append("发布：%s（北京）" % ev["pub"])
+        if ev["link"]:
+            lines.append(ev["link"])
+
+        body = "\n".join(lines)[:600]
+        okk, msg = R.bark_push(CFG, head, body, level, sound, "消息雷达", None)
+        print("  推送 [%d] %s -> %s" % (ev["score"], ev["title"][:40],
+                                        "成功" if okk else "失败:" + str(msg)[:60]))
+        if okk:
+            pushed += 1
+    return pushed
+
+
+# ============================================================
+# 二、大V：只抓 S 级（4 个），控制请求量
+# ============================================================
+def kol_round(st):
+    if not KOL:
+        return 0
+    try:
+        px = (CFG.get("proxy") or "").strip()
+        # "off" / 空 都表示直连；云端本来就是直连
+        KOL.set_proxy("" if px.lower() in ("", "off") else px)
+    except Exception:
+        pass
+
+    seen = set(st["kol_seen"])
+    now = time.time()
+    pushed = 0
+    ok_n = 0
+    fails = {}
+
+    # 每轮只抓 2 个 S 级，按轮次轮转。
+    # 4 个全抓在云端会让单次运行拖到 2 分钟以上，没必要 —— 15 分钟后还会再来一轮。
+    all_s = [k for k in KOL.KOLS if k.get("tier") == "S"]
+    if not all_s:
+        return 0
+    start = int(st.get("runs", 0)) % len(all_s)
+    targets = [all_s[(start + i) % len(all_s)] for i in range(min(2, len(all_s)))]
+    print("  大V 目标：%d 个 %s" % (len(targets), [k["h"] for k in targets]))
+
+    for k in targets:
+        try:
+            html = KOL.fetch_profile_html(k["h"], timeout=15, retries=1)
+            posts = KOL.parse_tweets(html)
+        except Exception as e:
+            fails[k["h"]] = str(e)[:70]
+            continue
+        if not posts:
+            fails[k["h"]] = "解析不到推文（X 可能改版）"
+            continue
+        ok_n += 1
+
+        for p in posts:
+            tid = str(p["id"])
+            if tid in seen:
+                continue
+            seen.add(tid)
+            st["kol_seen"].append(tid)
+
+            age = (now - p["ts"] / 1000.0) if p.get("ts") else 999999
+            a = KOL.analyze_post(p["text"], k, p.get("likes", 0),
+                                 p.get("is_rt", False), p.get("is_reply", False), age)
+
+            if not st["baseline"] or pushed >= MAX_PUSH_PER_ROUND:
+                continue
+            if age > 6 * 3600:
+                continue
+
+            want, level, sound = KOL.push_plan(
+                a["score"], a.get("project_risk", False), CFG["kol_push_min"])
+            if not want:
+                continue
+
+            head = "🐦 %s · %d分 %s" % (k["name"], a["score"], a["dir"])
+            lines = [KOL.clean_text(p["text"], 220)]
+            if a.get("coins"):
+                lines.append("涉及：" + "/".join(a["coins"][:5]))
+            if a.get("reasons"):
+                lines.append("依据：" + "、".join(a["reasons"][:4]))
+            lines.append(KOL.tweet_url(k["h"], tid))
+            body = "\n".join(lines)[:600]
+
+            okk, msg = R.bark_push(CFG, head, body, level, sound, "大V动态", None)
+            print("  推送大V %s [%d] -> %s" % (k["h"], a["score"],
+                                              "成功" if okk else "失败"))
+            if okk:
+                pushed += 1
+
+    print("  大V：%d 成功 / %d 失败 %s" % (ok_n, len(fails), list(fails.keys())[:4]))
+    return pushed
+
+
+# ============================================================
+# 三、日历：T-24h / T-2h / T-15m
+# ============================================================
+def cal_round(st):
+    now = datetime.now(BJT)
+    evs = R.calendar_events(days=7)
+
+    # 同一时刻撞车只提醒影响最大的
+    best = {}
+    for e in evs:
+        kk = e["at"].strftime("%Y%m%d%H%M")
+        if kk not in best or e["impact"] > best[kk]["impact"]:
+            best[kk] = e
+
+    done = set(st["cal_done"])
+    pushed = 0
+    for e in best.values():
+        dt = (e["at"] - now).total_seconds()
+        if dt < 0 or dt > 24 * 3600:
+            continue
+
+        stage = None
+        for secs, sid, label, level, sound in R.CAL_STAGES:
+            if dt <= secs:
+                if (e["id"] + "|" + sid) in done:
+                    break
+                stage = (sid, label, level, sound)
+                break
+        if not stage:
+            continue
+
+        sid, label, level, sound = stage
+        if e["impact"] <= 1:
+            if sid != "15m":
+                continue
+            if 0 <= e["at"].hour < 7:
+                continue
+
+        icon = R.CAL_KINDS.get(e["kind"], "•")
+        stars = "★" * e["impact"] + "☆" * (3 - e["impact"])
+        if sid == "24h":
+            label = "今天" if e["at"].date() == now.date() else "明天"
+        head = "%s %s %s · %s" % (icon, label, e["at"].strftime("%H:%M"),
+                                  e["title"][:26])
+        body = "%s  %s" % (stars, e["title"])
+        if e.get("coins"):
+            body += "\n涉及：" + e["coins"]
+        if e.get("note"):
+            body += "\n" + e["note"][:150]
+
+        if e["impact"] >= 3:
+            level, sound = "critical", "alarm"
+        elif e["impact"] == 2:
+            level, sound = "timeSensitive", "bell"
+        else:
+            level, sound = "active", "bell"
+
+        okk, _ = R.bark_push(CFG, head, body, level, sound, "事件日历", None)
+        if okk:
+            st["cal_done"].append(e["id"] + "|" + sid)
+            pushed += 1
+            print("  推送日历 %s %s" % (label, e["title"][:30]))
+    return pushed
+
+
+# ============================================================
+def main():
+    t0 = time.time()
+    if not CFG["bark_key"]:
+        print("[error] 没有配置 BARK_KEY，仓库 Secrets 里设一个")
+        return 2
+
+    st = load_state()
+    st["runs"] = int(st.get("runs", 0)) + 1
+    print("=" * 56)
+    print("  消息雷达 · 云端版  第 %d 轮  %s" % (
+        st["runs"], datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")))
+    print("=" * 56)
+
+    total = 0
+    for name, fn in (("日历", cal_round), ("新闻", news_round), ("大V", kol_round)):
+        try:
+            total += fn(st) or 0
+        except Exception:
+            print("  [%s] 异常：\n%s" % (name, traceback.format_exc()[-600:]))
+        # 每完成一步就落盘：万一后面某步超时被杀，前面的成果不白跑
+        st["baseline"] = True
+        st["last_run"] = int(time.time())
+        save_state(st)
+
+    print("--- 本轮推送 %d 条，用时 %.1f 秒 ---" % (total, time.time() - t0))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
