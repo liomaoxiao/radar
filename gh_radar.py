@@ -428,10 +428,16 @@ def jina_posts(handle, timeout=30):
 
 def jina_posts_multi(handle, timeout=20):
     """
-    特别关注专用：依次试多个入口，谁吐出推文就用谁。
+    特别关注专用：把几个入口全试一遍，合并去重后返回。
+
+    不「第一个有推文就收工」是有原因的：每个入口的缓存新旧不一样，
+    先返回的可能是半小时前的旧快照，而另一条入口已经刷出他的新推了。
+    全试完再合并，谁先刷新都能被看见 —— 这是压低延迟最有效的一招。
+
     返回 (posts, diag)。diag 会进云端日志 —— 通道全挂那天，
     看一眼日志就知道是「登录墙」还是「网络不通」，不用猜。
     """
+    merged = {}
     diag = []
     for tpl in JINA_TARGETS:
         target = tpl.format(h=handle)
@@ -442,11 +448,14 @@ def jina_posts_multi(handle, timeout=20):
             continue
         posts = parse_jina_text(txt, handle)
         if posts:
+            for p in posts:
+                merged[p["id"]] = p
             diag.append("%s -> %d 条" % (target[:44], len(posts)))
-            return posts, " | ".join(diag)
-        head = re.sub(r"\s+", " ", txt[:160]).strip()
-        diag.append("%s -> %dB/0条 [%s]" % (target[:44], len(txt), head[:80]))
-    return [], " | ".join(diag)
+        else:
+            head = re.sub(r"\s+", " ", txt[:160]).strip()
+            diag.append("%s -> %dB/0条 [%s]" % (target[:44], len(txt), head[:60]))
+    out = sorted(merged.values(), key=lambda p: -p["ts"])
+    return out, " | ".join(diag)
 
 
 def kol_round(st):
