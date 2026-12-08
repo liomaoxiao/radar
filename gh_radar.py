@@ -61,9 +61,43 @@ CFG = {
     "push_min_score": env_int("PUSH_MIN", 55),
     "push_critical_score": env_int("PUSH_CRIT", 75),
     "kol_push_min": env_int("KOL_MIN", 60),
+    # 多久没推过就发一条「还活着」的静音通知；设 0 关闭
+    "heartbeat_hours": env_int("HEARTBEAT_HOURS", 12),
 }
 
 MAX_PUSH_PER_ROUND = 3      # 一轮最多推几条，防止刷屏
+
+
+# ============================================================
+# 日志脱敏
+# 仓库是公开的 —— Actions 日志全世界都能看。
+# 万一某条异常信息把推送密钥带进日志，等于把钥匙挂在门口。
+# 所以在输出流这一层做替换：无论谁 write，密钥都变成 ***。
+# （只在模块内覆盖 print 是不够的 —— traceback 走的是 stderr。）
+# ============================================================
+_SENSITIVE = [(CFG["bark_key"] or "").strip()]
+
+
+class _Scrubber:
+    def __init__(self, stream):
+        self._s = stream
+
+    def write(self, data):
+        try:
+            for sec in _SENSITIVE:
+                if sec and len(sec) >= 6 and sec in data:
+                    data = data.replace(sec, "***")
+        except Exception:
+            pass
+        return self._s.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+
+if _SENSITIVE[0] and len(_SENSITIVE[0]) >= 6:
+    sys.stdout = _Scrubber(sys.stdout)
+    sys.stderr = _Scrubber(sys.stderr)
 
 
 # ============================================================
@@ -397,6 +431,7 @@ def main():
         return 2
 
     st = load_state()
+    was_baseline = not bool(st.get("baseline"))   # 本轮是不是「首轮建基线」
     st["runs"] = int(st.get("runs", 0)) + 1
     print("=" * 56)
     print("  消息雷达 · 云端版  第 %d 轮  %s" % (
@@ -410,11 +445,49 @@ def main():
         except Exception:
             print("  [%s] 异常：\n%s" % (name, traceback.format_exc()[-600:]))
         # 每完成一步就落盘：万一后面某步超时被杀，前面的成果不白跑
-        st["baseline"] = True
         st["last_run"] = int(time.time())
         save_state(st)
 
+    # 基线只能在整个首轮「全部跑完之后」才置位。
+    # 原先写在循环里 —— 日历一跑完就置了 True，等轮到新闻时它已经
+    # 以为「不是第一轮」，于是把几百条存量旧闻当新消息，一口气推满 3 条。
+    # 首轮的正确语义是：只记、不推。
+    if not st["baseline"]:
+        st["baseline"] = True
+        print("  （首轮已完成，基线已建立；下一轮开始正常推送）")
+        save_state(st)
+
     print("--- 本轮推送 %d 条，用时 %.1f 秒 ---" % (total, time.time() - t0))
+
+    if total > 0:
+        st["last_alert"] = int(time.time())
+        save_state(st)
+    elif not was_baseline:
+        # 「它还活着吗」—— 长时间一条都不推时，主动报个平安。
+        # 用 passive 级别：不进通知中心弹窗、不响铃，只在通知列表里躺着。
+        gap = time.time() - float(st.get("last_alert", 0) or 0)
+        if CFG["heartbeat_hours"] > 0 and gap > CFG["heartbeat_hours"] * 3600:
+            okk, msg = R.bark_push(
+                CFG,
+                "✅ 雷达在跑 · 暂无大事",
+                "已经 %d 小时没有值得推的消息了。\n"
+                "这台机器一直在按点抓新闻和推特，"
+                "有够格的消息才吵你，没有就安静。\n\n"
+                "（这条每 %d 小时最多一条，用来让你确认它没死）"
+                % (int(gap / 3600), CFG["heartbeat_hours"]),
+                "passive", None, "消息雷达", None)
+            print("  心跳推送 -> %s" % ("成功" if okk else "失败:" + str(msg)[:60]))
+            if okk:
+                st["last_alert"] = int(time.time())
+            else:
+                # 失败别每轮都重试（5 分钟一轮会打烂推送接口），一小时后再说
+                st["last_alert"] = int(time.time()) - max(0, CFG["heartbeat_hours"] - 1) * 3600
+            save_state(st)
+    else:
+        # 首轮刚建完基线，把计时起点定在现在，别一上来就说「已经两万小时没消息」
+        st["last_alert"] = int(time.time())
+        save_state(st)
+
     return 0
 
 
