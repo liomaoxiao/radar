@@ -1,0 +1,24 @@
+name: 通道体检
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 试各个推文入口
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -u - <<'PY'
+          import gh_radar as G
+          posts, diag = G.jina_posts_multi(G.VIP_HANDLE)
+          print("VIP通道体检: 拿到 %d 条" % len(posts))
+          print(diag)
+          for p in posts[:5]:
+              print("  ", p["id"], p["text"][:70])
+          PY
