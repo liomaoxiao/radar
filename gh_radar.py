@@ -325,14 +325,26 @@ def news_round(st):
 #   推文 ID 是真的（跟直连通道是同一套 ID，去重不会乱），
 #   时间是相对值（1h / 2d）或日期（Jan 5, 2025）。
 #   拿不到点赞/转发数 —— 打分会略保守，但「谁说了什么」是准的。
-JINA_BASE = "https://r.jina.ai/https://x.com/"
+JINA_ROOT = "https://r.jina.ai/"
+JINA_BASE = JINA_ROOT + "https://x.com/"      # 兼容旧调用
+# 同一个主页，换入口常常能命中不同缓存。
+# 2026-12-08 实测：x.com 那条被 X 挡成登录墙（无推文条目）时，
+# twitter.com / mobile.x.com 两个入口仍能吐出完整时间线。
+# 所以特别关注不把命押在一条上，依次试，谁出推文用谁。
+JINA_TARGETS = (
+    "https://x.com/{h}",
+    "https://twitter.com/{h}",
+    "https://mobile.x.com/{h}",
+    "https://x.com/{h}?lang=zh",
+)
 JINA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
+# 放宽到两种链接写法 —— 不同缓存版本吐出来的域名不一样，写死 x.com 会全漏
 _RE_TWEET = re.compile(
-    r"^\s*\*\s+\[\]\(https://x\.com/[A-Za-z0-9_]+/status/(\d{6,25})\)", re.M)
+    r"^\s*\*\s+\[\]\(https://(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d{6,25})\)", re.M)
 _RE_TIMEMK = re.compile(
-    r"\[([^\]]{1,30})\]\(https://x\.com/[A-Za-z0-9_]+/status/\d{6,25}\)")
+    r"\[([^\]]{1,30})\]\(https://(?:x|twitter)\.com/[A-Za-z0-9_]+/status/\d{6,25}\)")
 _RE_IMG = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _RE_MDL = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 
@@ -364,25 +376,26 @@ def _rel_ms(tok, now):
     return 0
 
 
-def jina_posts(handle, timeout=30):
-    """走阅读代理拿推文，返回结构跟 KOL.parse_tweets 一致。"""
+def jina_fetch(target, timeout=25):
+    """取一个入口的 markdown 原文。"""
     req = urllib.request.Request(
-        JINA_BASE + handle,
+        JINA_ROOT + target,
         headers={"User-Agent": JINA_UA, "Accept": "text/plain,*/*"})
-    txt, last = "", None
+    last = None
     for i in range(2):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                txt = r.read().decode("utf-8", "ignore")
-            break
+                return r.read().decode("utf-8", "ignore")
         except Exception as e:
             last = e
             if i == 0:
-                time.sleep(2)
-    if not txt:
-        raise Exception("jina 不通：%s" % str(last)[:60])
+                time.sleep(1)
+    raise Exception("jina 不通：%s" % str(last)[:70])
 
-    now = time.time()
+
+def parse_jina_text(txt, handle, now=None):
+    """把阅读代理返回的 markdown 解析成推文列表。"""
+    now = now or time.time()
     marks = list(_RE_TWEET.finditer(txt))
     posts = []
     for i, m in enumerate(marks):
@@ -405,6 +418,35 @@ def jina_posts(handle, timeout=30):
         })
     posts.sort(key=lambda p: -p["ts"])
     return posts
+
+
+def jina_posts(handle, timeout=30):
+    """走阅读代理拿推文（大V板块用，单入口就够）。"""
+    return parse_jina_text(
+        jina_fetch(JINA_TARGETS[0].format(h=handle), timeout), handle)
+
+
+def jina_posts_multi(handle, timeout=20):
+    """
+    特别关注专用：依次试多个入口，谁吐出推文就用谁。
+    返回 (posts, diag)。diag 会进云端日志 —— 通道全挂那天，
+    看一眼日志就知道是「登录墙」还是「网络不通」，不用猜。
+    """
+    diag = []
+    for tpl in JINA_TARGETS:
+        target = tpl.format(h=handle)
+        try:
+            txt = jina_fetch(target, timeout)
+        except Exception as e:
+            diag.append("%s -> %s" % (target[:44], str(e)[:55]))
+            continue
+        posts = parse_jina_text(txt, handle)
+        if posts:
+            diag.append("%s -> %d 条" % (target[:44], len(posts)))
+            return posts, " | ".join(diag)
+        head = re.sub(r"\s+", " ", txt[:160]).strip()
+        diag.append("%s -> %dB/0条 [%s]" % (target[:44], len(txt), head[:80]))
+    return [], " | ".join(diag)
 
 
 def kol_round(st):
@@ -505,12 +547,14 @@ def kol_round(st):
 
 def vip_round(st):
     """熬鹰资本：每发一条新推就直接推手机，不看分数、不筛内容、不设冷却。"""
-    posts, why = [], ""
-    # GitHub 在美国，x.com 直连必回 403 —— 直接走阅读代理，省掉一次 15 秒超时。
+    posts, why, diag = [], "", ""
+    # GitHub 在美国，x.com 直连必回 403 —— 走阅读代理，多入口依次试。
     try:
-        posts = jina_posts(VIP_HANDLE)
+        posts, diag = jina_posts_multi(VIP_HANDLE)
+        if not posts:
+            print("  [特别关注] 通道体检：%s" % diag[:520])
     except Exception as e:
-        why = "阅读代理 " + str(e)[:70]
+        why = "通道异常 " + str(e)[:70]
     if not posts and CFG["proxy"].lower() not in ("", "off"):
         # 只有本机联调（配了代理）才值得再试直连；云端不浪费这一趟
         try:
@@ -520,9 +564,10 @@ def vip_round(st):
         except Exception as e2:
             why += "；直连 " + str(e2)[:45]
     if not posts:
-        print("  [特别关注] 本轮没抓到推文：%s" % (why[:130] or "页面没有推文条目"))
+        print("  [特别关注] 本轮没抓到推文：%s" % (why[:130] or "所有入口都没吐出推文"))
         return 0
-    print("  [特别关注] @%s 抓到 %d 条" % (VIP_HANDLE, len(posts)))
+    print("  [特别关注] @%s 抓到 %d 条（%s）"
+          % (VIP_HANDLE, len(posts), diag[-160:]))
 
     # 记进全局去重表：普通大V板块就别把同一条再按分数推一遍了
     seen = set(st["kol_seen"])
