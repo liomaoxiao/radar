@@ -12,11 +12,13 @@ GitHub 的服务器在美国，所以：
   · Coinbase / 各家 RSS / X 都正常
 """
 import os
+import re
 import sys
 import json
 import time
 import importlib
 import traceback
+import urllib.request
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -281,6 +283,96 @@ def news_round(st):
 # ============================================================
 # 二、大V：只抓 S 级（4 个），控制请求量
 # ============================================================
+# 备用通道的来历（实测，不是猜的）：
+#   GitHub 的机器在美国，x.com 对它直接回 HTTP 403 —— IP 封锁，改请求头没用。
+#   实测能通的是 r.jina.ai（免费网页阅读代理，无需 key）：
+#   给它 x.com 的主页，它回 markdown，一条推文一行，长这样：
+#     *   [](https://x.com/名字/status/ID)  [1h](…/status/ID)   正文…
+#   推文 ID 是真的（跟直连通道是同一套 ID，去重不会乱），
+#   时间是相对值（1h / 2d）或日期（Jan 5, 2025）。
+#   拿不到点赞/转发数 —— 打分会略保守，但「谁说了什么」是准的。
+JINA_BASE = "https://r.jina.ai/https://x.com/"
+JINA_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+_RE_TWEET = re.compile(
+    r"^\s*\*\s+\[\]\(https://x\.com/[A-Za-z0-9_]+/status/(\d{6,25})\)", re.M)
+_RE_TIMEMK = re.compile(
+    r"\[([^\]]{1,30})\]\(https://x\.com/[A-Za-z0-9_]+/status/\d{6,25}\)")
+_RE_IMG = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_RE_MDL = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
+
+def _md_plain(s):
+    s = _RE_IMG.sub("", s)
+    s = _RE_MDL.sub(r"\1", s)      # 保留链接文字 —— $SOL / #Kraken 这些信号就在文字里
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+
+def _rel_ms(tok, now):
+    """'1h' / '2d' / 'now' / 'Jan 5, 2025' -> 毫秒时间戳（取不到就 0）"""
+    tok = (tok or "").strip()
+    m = re.match(r"^(\d+)\s*([smhd])\b", tok)
+    if m:
+        sec = {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        return int((now - int(m.group(1)) * sec) * 1000)
+    if tok.lower() == "now":
+        return int(now * 1000)
+    for fmt in ("%b %d, %Y", "%b %d"):
+        try:
+            dt = datetime.strptime(tok, fmt)
+            if fmt == "%b %d":
+                dt = dt.replace(year=datetime.now(BJT).year)
+            return int(dt.timestamp() * 1000)
+        except Exception:
+            pass
+    return 0
+
+
+def jina_posts(handle, timeout=30):
+    """走阅读代理拿推文，返回结构跟 KOL.parse_tweets 一致。"""
+    req = urllib.request.Request(
+        JINA_BASE + handle,
+        headers={"User-Agent": JINA_UA, "Accept": "text/plain,*/*"})
+    txt, last = "", None
+    for i in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                txt = r.read().decode("utf-8", "ignore")
+            break
+        except Exception as e:
+            last = e
+            if i == 0:
+                time.sleep(2)
+    if not txt:
+        raise Exception("jina 不通：%s" % str(last)[:60])
+
+    now = time.time()
+    marks = list(_RE_TWEET.finditer(txt))
+    posts = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(txt)
+        blk = txt[m.end():end]
+        tm = _RE_TIMEMK.search(blk)
+        if not tm:
+            continue
+        text = _md_plain(blk[tm.end():])
+        if len(text) < 8:
+            continue
+        posts.append({
+            "id": m.group(1),
+            "text": text[:1200],
+            "ts": _rel_ms(tm.group(1), now),
+            "likes": 0, "rts": 0, "replies": 0, "quotes": 0,
+            "author": handle,
+            "is_rt": text.startswith("RT @"),
+            "is_reply": False,
+        })
+    posts.sort(key=lambda p: -p["ts"])
+    return posts
+
+
 def kol_round(st):
     if not KOL:
         return 0
@@ -307,14 +399,29 @@ def kol_round(st):
     print("  大V 目标：%d 个 %s" % (len(targets), [k["h"] for k in targets]))
 
     for k in targets:
+        posts, why = [], ""
         try:
             html = KOL.fetch_profile_html(k["h"], timeout=15, retries=1)
             posts = KOL.parse_tweets(html)
+            if not posts:
+                why = "直连能连上但解析不到推文"
         except Exception as e:
-            fails[k["h"]] = str(e)[:70]
-            continue
+            why = "直连 " + str(e)[:40]
+
         if not posts:
-            fails[k["h"]] = "解析不到推文（X 可能改版）"
+            # GitHub 在美国，x.com 直接 403（IP 封锁）—— 换阅读代理再试一次。
+            # 这条路径拿不到点赞数，但推文 ID 与正文是真的，去重和打分照常。
+            try:
+                posts = jina_posts(k["h"])
+                if posts:
+                    print("  %s 直连不行（%s），改走阅读代理，拿到 %d 条"
+                          % (k["h"], why, len(posts)))
+            except Exception as e2:
+                fails[k["h"]] = "%s；代理 %s" % (why, str(e2)[:55])
+                continue
+
+        if not posts:
+            fails[k["h"]] = why + "；代理也没拿到推文"
             continue
         ok_n += 1
 
