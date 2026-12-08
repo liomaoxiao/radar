@@ -1,0 +1,13 @@
+# 这些是运行时产生的，不该传到仓库里
+state.json
+state.json.bak
+radar.db
+*.log
+__pycache__/
+*.pyc
+
+# 本地调试用的代理配置
+.env
+
+# 本地上传工具，云端用不到
+上传到GitHub.bat
