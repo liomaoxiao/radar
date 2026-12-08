@@ -1,0 +1,96 @@
+name: 消息雷达
+
+# 什么时候跑
+on:
+  schedule:
+    # GitHub 的定时用 UTC，每 15 分钟一次。
+    # 故意避开整点（4/19/34/49 分）—— 全世界的免费用户都爱写 "0,15,30,45"，
+    # 整点那几分钟排队最狠，能拖十几分钟才启动。
+    - cron: "4,19,34,49 * * * *"
+  # 网页上点一下就能手动跑一轮，调试用
+  workflow_dispatch:
+  # 保活提交不该再触发一次运行
+  push:
+    paths-ignore:
+      - ".last_keepalive"
+
+# 同一时间只允许一轮在跑：两轮叠在一起会互相覆盖 state.json，导致重复推送
+concurrency:
+  group: radar
+  cancel-in-progress: false
+
+permissions:
+  contents: write      # 保活步骤要能 push
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # ---------- 恢复"哪些已经推过"的记录 ----------
+      # GitHub 的机器每轮都是全新的，不恢复就会每轮都当成第一次跑，永远不推送。
+      # key 里带 run_id 才能每次都存进去；restore-keys 前缀匹配会捞到最近一次。
+      - name: 恢复去重状态
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: radar-state-${{ github.run_id }}
+          restore-keys: |
+            radar-state-
+
+      - name: 看状态恢复上了没
+        run: |
+          if [ -f state.json ]; then
+            python -c "import json;d=json.load(open('state.json',encoding='utf-8'));print('  已恢复：第 %d 轮 / 记着 %d 条新闻 / %d 条推文' % (d.get('runs',0),len(d.get('news_seen',[])),len(d.get('kol_seen',[]))))"
+          else
+            echo "::warning::没有历史状态 —— 本轮只建基线（下一轮才开始推送）"
+          fi
+
+      # ---------- 跑正事 ----------
+      - name: 跑一轮雷达
+        env:
+          # 在仓库 Settings → Secrets and variables → Actions 里加 BARK_KEY
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          # 让中文日志在 Ubuntu 上正常输出
+          PYTHONIOENCODING: utf-8
+        run: python -u gh_radar.py
+
+      # ---------- 存回去 ----------
+      # 用 always()：哪怕脚本中途出错，已经推过的也要记下来，
+      # 否则下一轮会把同样的消息再推一遍。
+      - name: 保存去重状态
+        if: always() && hashFiles('state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: radar-state-${{ github.run_id }}
+
+      # ---------- 保活 ----------
+      # GitHub 有个坑：仓库连续 60 天没有任何提交，会自动把定时任务关掉，
+      # 而且不通知你 —— 表现就是"突然一条消息都不推了"。
+      # 所以每 25 天自动提交一个心跳文件，把定时任务保活。
+      - name: 保活（防 GitHub 关掉定时任务）
+        if: always()
+        run: |
+          set -e
+          if [ -f .last_keepalive ]; then
+            last=$(date -r .last_keepalive +%s)
+          else
+            last=0
+          fi
+          now=$(date +%s)
+          if [ $(( (now - last) / 86400 )) -ge 25 ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_keepalive
+            git config user.name  "radar-bot"
+            git config user.email "radar-bot@users.noreply.github.com"
+            git add .last_keepalive
+            git commit -m "keepalive $(date -u +%Y-%m-%d)" || true
+            git push || echo "::warning::保活 push 失败，检查 Settings → Actions → General 的 Workflow permissions"
+          fi
