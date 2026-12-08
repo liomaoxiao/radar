@@ -355,6 +355,10 @@ def kol_round(st):
                 pushed += 1
 
     print("  大V：%d 成功 / %d 失败 %s" % (ok_n, len(fails), list(fails.keys())[:4]))
+    # 失败原因必须打出来 —— 云端日志是唯一能查的地方，
+    # 只报「失败」不报「为什么」，出问题就只能瞎猜。
+    for hh, why in fails.items():
+        print("     %s 失败原因：%s" % (hh, why))
     return pushed
 
 
