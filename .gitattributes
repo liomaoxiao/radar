@@ -1,0 +1,6 @@
+# 仓库里一律用 LF，避免 Windows 的 CRLF 把 GitHub 上的 shell 脚本搞坏
+* text=auto eol=lf
+
+# 双击运行的 bat 必须保持 CRLF，否则 cmd 解析会闪退
+*.bat text eol=crlf
+*.cmd text eol=crlf
