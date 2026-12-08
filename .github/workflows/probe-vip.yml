@@ -4,21 +4,37 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: 试各个推文入口
+      - name: 测实时通道
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python -u - <<'PY'
-          import gh_radar as G
-          posts, diag = G.jina_posts_multi(G.VIP_HANDLE)
-          print("VIP通道体检: 拿到 %d 条" % len(posts))
-          print(diag)
-          for p in posts[:5]:
-              print("  ", p["id"], p["text"][:70])
+          import re, urllib.request, time
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+          RE = re.compile(r"status/(\d{15,25})")
+          cases = [
+            ("jina 默认", "https://r.jina.ai/https://x.com/thankUcrypto", {}),
+            ("jina 强制刷新", "https://r.jina.ai/https://x.com/thankUcrypto", {"X-No-Cache": "true"}),
+            ("jina twitter+刷新", "https://r.jina.ai/https://twitter.com/thankUcrypto", {"X-No-Cache": "true"}),
+            ("jina 破缓存参数", "https://r.jina.ai/https://x.com/thankUcrypto?t=" + str(int(time.time())), {}),
+            ("syndication", "https://syndication.twitter.com/srv/timeline-profile/screen-name/thankUcrypto", {}),
+          ]
+          for name, url, extra in cases:
+              h = {"User-Agent": UA, "Accept": "text/plain,*/*"}
+              h.update(extra)
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=25) as r:
+                      txt = r.read().decode("utf-8", "ignore")
+                  ids = set(RE.findall(txt))
+                  print("RESULT %-18s HTTP %s  %6dB  ids=%d  %s" % (
+                      name, r.status, len(txt), len(ids),
+                      re.sub(r"\s+", " ", txt[:70])))
+              except Exception as e:
+                  print("RESULT %-18s FAIL %s" % (name, str(e)[:90]))
           PY
