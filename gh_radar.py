@@ -58,6 +58,9 @@ CFG = {
     # 云端不设这个变量 → 直连；本地联调时设成 http://127.0.0.1:7897
     "proxy": (os.environ.get("RADAR_PROXY") or "off").strip(),
     "bark_key": (os.environ.get("BARK_KEY") or "").strip(),
+    # 校验暗号：每条真推送都带，你认这个码，没有/不对的一律当假的。
+    # 存在 Secret 里，API 读不到明文；改 workflow 才能套出来 —— 所以 PAT 必须删。
+    "bark_sig": (os.environ.get("BARK_SIG") or "").strip(),
     "bark_server": "https://api.day.app",
     "push_enabled": True,
     "push_min_score": env_int("PUSH_MIN", 55),
@@ -113,7 +116,7 @@ def vip_clean(t, limit=420):
 # 所以在输出流这一层做替换：无论谁 write，密钥都变成 ***。
 # （只在模块内覆盖 print 是不够的 —— traceback 走的是 stderr。）
 # ============================================================
-_SENSITIVE = [(CFG["bark_key"] or "").strip()]
+_SENSITIVE = [(CFG["bark_key"] or "").strip(), (CFG["bark_sig"] or "").strip()]
 
 
 class _Scrubber:
@@ -133,7 +136,7 @@ class _Scrubber:
         return getattr(self._s, name)
 
 
-if _SENSITIVE[0] and len(_SENSITIVE[0]) >= 6:
+if any(sec and len(sec) >= 6 for sec in _SENSITIVE):
     sys.stdout = _Scrubber(sys.stdout)
     sys.stderr = _Scrubber(sys.stderr)
 
