@@ -10,31 +10,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: 测实时通道
+      # 以后「怎么没消息」时，在 Actions 里点一下这个，
+      # 就能看到四个入口分别抓到几条、最新推文 ID 是多少。
+      - name: 看熬鹰资本通道
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python -u - <<'PY'
-          import re, urllib.request, time
-          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
-          RE = re.compile(r"status/(\d{15,25})")
-          cases = [
-            ("jina 默认", "https://r.jina.ai/https://x.com/thankUcrypto", {}),
-            ("jina 强制刷新", "https://r.jina.ai/https://x.com/thankUcrypto", {"X-No-Cache": "true"}),
-            ("jina twitter+刷新", "https://r.jina.ai/https://twitter.com/thankUcrypto", {"X-No-Cache": "true"}),
-            ("jina 破缓存参数", "https://r.jina.ai/https://x.com/thankUcrypto?t=" + str(int(time.time())), {}),
-            ("syndication", "https://syndication.twitter.com/srv/timeline-profile/screen-name/thankUcrypto", {}),
-          ]
-          for name, url, extra in cases:
-              h = {"User-Agent": UA, "Accept": "text/plain,*/*"}
-              h.update(extra)
-              try:
-                  with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=25) as r:
-                      txt = r.read().decode("utf-8", "ignore")
-                  ids = set(RE.findall(txt))
-                  print("RESULT %-18s HTTP %s  %6dB  ids=%d  %s" % (
-                      name, r.status, len(txt), len(ids),
-                      re.sub(r"\s+", " ", txt[:70])))
-              except Exception as e:
-                  print("RESULT %-18s FAIL %s" % (name, str(e)[:90]))
+          import gh_radar as G
+          posts, diag = G.jina_posts_multi(G.VIP_HANDLE)
+          print("VIP体检: 合并后 %d 条" % len(posts))
+          print("各入口:", diag)
+          if posts:
+              print("最新推 ID:", max(int(p["id"]) for p in posts))
+              for p in posts[:3]:
+                  print("  ", p["id"], G.vip_clean(p["text"], 60))
           PY
