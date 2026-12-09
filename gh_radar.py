@@ -1467,6 +1467,21 @@ def squawk_round(st):
             print("  [抢发] @%s 没抓到（%s）" % (handle, diag[-110:]))
             continue
 
+        # 和熬鹰同一个病：gql 返回的时间线里没有「最新的那几条」，
+        # 于是水位永远停在旧位置、待推恒为 0，日志还一声不响。
+        # 每轮再用一个阅读代理入口补一次最新，按 ID 去重合并。
+        try:
+            latest, _dj = jina_posts_multi(handle, timeout=22,
+                                           targets=JINA_TARGETS[:1])
+            if latest:
+                have = set(str(p["id"]) for p in posts)
+                add = [p for p in latest if str(p["id"]) not in have]
+                if add:
+                    posts = list(posts) + add
+                    diag = "%s | 补最新 %d 条" % (diag, len(add))
+        except Exception:
+            pass
+
         ids = []
         for p in posts:
             try:
@@ -1499,6 +1514,13 @@ def squawk_round(st):
             print("  [抢发] @%s 断开 %d 分钟刚恢复，跳过积压"
                   % (handle, (int(time.time()) - prev_ok) // 60))
             continue
+
+        # 可观测性：这一行就是「通道到底通不通」的答案。
+        # 抓到的条数、最新 ID、水位、还有几条没看过 —— 缺了它，
+        # 「安静」和「死了」在日志里长得一模一样。
+        print("  [抢发] @%s 抓 %d 条（%s），最新 %s，水位 %s，待看 %d"
+              % (handle, len(ids), diag[-90:], newest, last,
+                 sum(1 for i, _ in ids if i > last)))
 
         got = 0
         for iid, p in ids:
