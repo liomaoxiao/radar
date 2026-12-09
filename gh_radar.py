@@ -21,6 +21,7 @@ import importlib
 import traceback
 import urllib.request
 import urllib.parse
+from html import unescape as _unescape
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -1397,9 +1398,54 @@ def edgar_round(st):
 # 两条都不中 -> 一条都不推（每天大量宏观闲聊就死在这一步）
 # ============================================================
 SQUAWK = [
-    ("DeItaone", "Walter Bloomberg", "财经"),
-    ("TreeNewsFeed", "Tree News", "币圈"),
+    ("DeItaone", "Walter Bloomberg", "财经", "x"),
+    ("tree_news", "Tree News", "币圈", "tg"),
 ]
+
+# ------------------------------------------------------------
+# TG 通道：t.me/s/{channel} 是 Telegram 的「公开频道预览页」——
+# 不用登录、不用 API、不用 token，返回服务端渲染好的 HTML。
+#
+# 为什么必须有它：X 对**未登录游客**只给「热门」时间线。
+# 实测（2026-12-09）：@DeItaone 的 gql / syndication 都是同一批 100 条，
+# 最新一条停在 2025-11-13，最老到 2021-01；@TreeNewsFeed 21 条横跨 38 天。
+# 拿它定水位，待推恒为 0 —— 通道「通着」，但永远看不到新东西。
+#
+# Tree News 在 TG 上是原生发布，经常比 X 还早几分钟，
+# 而且 t.me/s/ 从 GitHub 的机器能直连（实测 t.me/s/tree_news 20 条，
+# 最后一条就在几小时前）。所以币圈这条直接换 TG，绕开登录墙。
+# ------------------------------------------------------------
+_RE_TG_POST = re.compile(r'data-post="([^/"]+)/(\d+)"(.*?)(?=data-post="|$)', re.S)
+_RE_TG_TEXT = re.compile(
+    r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', re.S)
+_RE_TG_TIME = re.compile(r'<time[^>]+datetime="([^"]+)"')
+_RE_TG_TAG = re.compile(r"<[^>]+>")
+
+
+def tg_posts(channel, timeout=20):
+    """抓 TG 公开频道。返回结构与 X 的 posts 对齐（id/ts/text/is_rt/likes）。"""
+    page = _http_get("https://t.me/s/%s" % channel, timeout=timeout, retries=1)
+    out = []
+    for m in _RE_TG_POST.finditer(page):
+        mid, body = m.group(2), m.group(3)
+        tm = _RE_TG_TEXT.search(body)
+        if not tm:
+            continue                       # 纯图片/视频消息，没正文
+        raw = tm.group(1).replace("<br/>", "\n").replace("<br>", "\n")
+        txt = _unescape(_RE_TG_TAG.sub("", raw)).strip()
+        if not txt:
+            continue
+        ts = 0
+        ttm = _RE_TG_TIME.search(body)
+        if ttm:
+            try:
+                dt = datetime.strptime(ttm.group(1)[:19], "%Y-%m-%dT%H:%M:%S")
+                ts = int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+            except Exception:
+                ts = 0
+        out.append({"id": mid, "ts": ts, "text": txt, "is_rt": False, "likes": 0})
+    return out
+
 SQUAWK_MAX_PUSH = 2
 SQUAWK_GAP_SILENT = 3600  # 断 1 小时以上才恢复的，积压快讯直接跳过（过期就没价值）
 SQUAWK_ULTRA = re.compile(
@@ -1457,16 +1503,24 @@ def squawk_round(st):
         st["sq_baseline"] = True          # 本轮只记水位，不推存量
 
     pushed = 0
-    for handle, name, tag in SQUAWK:
+    for handle, name, tag, plat in SQUAWK:
         if pushed >= SQUAWK_MAX_PUSH:
             break
-        try:
-            posts, diag = twitter_posts(handle, timeout=40, prefer_syn=True)
-        except Exception as e:
-            print("  [抢发] @%s 异常：%s" % (handle, str(e)[:70]))
-            continue
+        if plat == "tg":
+            try:
+                posts = tg_posts(handle, timeout=25)
+                diag = "tg %d 条" % len(posts)
+            except Exception as e:
+                print("  [抢发] %s tg 异常：%s" % (handle, str(e)[:70]))
+                continue
+        else:
+            try:
+                posts, diag = twitter_posts(handle, timeout=40, prefer_syn=True)
+            except Exception as e:
+                print("  [抢发] @%s 异常：%s" % (handle, str(e)[:70]))
+                continue
         if not posts:
-            print("  [抢发] @%s 没抓到（%s）" % (handle, diag[-110:]))
+            print("  [抢发] %s 没抓到（%s）" % (handle, diag[-110:]))
             continue
 
         ids = []
@@ -1529,7 +1583,8 @@ def squawk_round(st):
             when = (datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%m-%d %H:%M")
                     if ts else "刚刚")
             body = "%s\n\n⚡ %s · %s · %s" % (text, name, tag, when)
-            url = "https://x.com/%s/status/%s" % (handle, iid)
+            url = ("https://t.me/%s/%s" % (handle, iid) if plat == "tg"
+                   else "https://x.com/%s/status/%s" % (handle, iid))
             okk, msg = R.bark_push(CFG, "⚡ 抢发 · %s" % name, body,
                                    level, "alarm" if level == "critical" else "bell",
                                    "抢发", url)

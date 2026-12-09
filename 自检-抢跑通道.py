@@ -288,6 +288,9 @@ def fake_multi(handle, timeout=45, md_fallback=True, **kw):
 
 
 real_multi = G.twitter_posts
+real_tg = G.tg_posts
+# TG 那条默认返回空：这里只验 X 侧的水位/去重，别真去打 t.me
+G.tg_posts = lambda ch, timeout=20: ([], "mock 空")
 R.bark_push = fake_push
 G.CFG["bark_key"] = "test"
 try:
