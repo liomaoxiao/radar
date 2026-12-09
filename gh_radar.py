@@ -16,6 +16,7 @@ import re
 import sys
 import json
 import time
+import gzip
 import importlib
 import traceback
 import urllib.request
@@ -511,6 +512,154 @@ def jina_posts_multi(handle, timeout=20, targets=None):
     return out, " | ".join(diag)
 
 
+# ============================================================
+# X 抓取：syndication 是唯一稳的路（2026-12-09 实测定案）
+# ============================================================
+#
+# 为什么放弃「x.com + 阅读代理」：
+#   ① x.com 直连：GitHub 美国 IP 一律 403
+#   ② 阅读代理把 x.com 转成 markdown：只剩头像和简介，推文列表被登录墙挡掉
+#      （实测 DeItaone 1752B / 熬鹰 2133B，正文一个字都没有）
+#   ③ 于是「能不能拿到推文」全看代理缓存里有没有旧快照 —— 时有时无，
+#      昨天的 5 条今天变 0 条，就是这么来的
+#
+# 现在走的路：
+#   syndication.twitter.com/srv/timeline-profile/screen-name/{handle}
+#   这是 X 给「嵌入式时间线小组件」用的公开接口，SSR 出来的 HTML 里
+#   直接带 __NEXT_DATA__，完整推文 JSON 就在里面（全文、时间、点赞数都有）。
+#   直连它会被 429（GitHub 共享 IP 被限流），让 r.jina.ai 的 IP 去打就绕开了。
+#   实测：DeItaone 197KB/100 条，zachxbt 547KB/106 条。
+#
+# 关键：必须带 x-respond-with: html。不加这个，jina 会转成 markdown，
+# __NEXT_DATA__ 又被丢掉，等于白抓。
+
+SYND_TPL = ("https://r.jina.ai/https://syndication.twitter.com"
+            "/srv/timeline-profile/screen-name/%s")
+_RE_NEXT_DATA = re.compile(
+    r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+
+
+def _http_get(url, headers=None, timeout=45, retries=2, backoff=2):
+    """带自定义头的 GET，自动解 gzip。失败抛异常，不静默返回空。"""
+    h = {"User-Agent": "Mozilla/5.0 (compatible; MessageRadar/1.0)",
+         "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+    if headers:
+        h.update(headers)
+    last = ""
+    for i in range(retries + 1):
+        try:
+            with urllib.request.urlopen(
+                    urllib.request.Request(url, headers=h), timeout=timeout) as r:
+                raw = r.read()
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return raw.decode("utf-8", "ignore")
+        except Exception as e:
+            last = "%s %s" % (type(e).__name__, str(e)[:70])
+            if i < retries:
+                time.sleep(backoff)
+    raise Exception(last or "unknown")
+
+
+def parse_syndication(html, handle=""):
+    """从 syndication 页的 __NEXT_DATA__ 里挖推文。
+
+    不写死路径 —— 递归找「同时带 full_text 和 id」的对象。
+    X 改版只会动外层包装，这两个字段是推文本体，几年没变过。
+    返回字段与 parse_jina_text 对齐（ts 是毫秒），下游不用改。
+    """
+    m = _RE_NEXT_DATA.search(html)
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return []
+
+    found = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            ft = o.get("full_text")
+            if isinstance(ft, str) and ft.strip():
+                tid = o.get("id_str")
+                if not tid and o.get("id") is not None:
+                    tid = str(o["id"])
+                if tid and tid not in found:
+                    found[tid] = o
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(data)
+
+    out = []
+    for tid, t in found.items():
+        txt = (t.get("full_text") or "").strip()
+        if len(txt) < 2:
+            continue
+        ts = 0
+        ca = t.get("created_at") or ""
+        try:
+            ts = int(datetime.strptime(ca[:19], "%Y-%m-%dT%H:%M:%S")
+                     .replace(tzinfo=timezone.utc).timestamp() * 1000)
+        except Exception:
+            pass
+        u = t.get("user") or {}
+        out.append({
+            "id": tid,
+            "text": txt[:1200],
+            "ts": ts,
+            "likes": int(t.get("favorite_count") or 0),
+            "rts": int(t.get("retweet_count") or 0),
+            "replies": int(t.get("reply_count") or 0),
+            "quotes": int(t.get("quote_count") or 0),
+            "author": u.get("screen_name") or handle,
+            "author_name": u.get("name") or "",
+            "followers": int(u.get("followers_count") or 0),
+            "is_rt": bool(t.get("retweeted_status")) or txt.startswith("RT @"),
+            "is_reply": bool(t.get("in_reply_to_status_id_str")),
+        })
+    out.sort(key=lambda p: -p["ts"])
+    return out
+
+
+def syndication_posts(handle, timeout=45):
+    """抓一个账号的推文，返回 (posts, diag)。"""
+    try:
+        html = _http_get(SYND_TPL % handle,
+                         {"x-respond-with": "html"}, timeout=timeout)
+    except Exception as e:
+        return [], "syndication 不通：%s" % str(e)[:80]
+    posts = parse_syndication(html, handle)
+    if posts:
+        return posts, "syndication %dKB/%d条" % (len(html) // 1024, len(posts))
+    return [], "syndication %dB/0条" % len(html)
+
+
+def twitter_posts(handle, timeout=45, md_fallback=True):
+    """X 推文统一入口：syndication 优先，拿不到再退回旧的 markdown 路。
+
+    两条都留着是有意的：syndication 偶尔被 jina 限流，那时旧路
+    （虽然常常只拿到缓存快照）至少能吐几条，比整轮空手强。
+    """
+    posts, why = syndication_posts(handle, timeout=timeout)
+    if posts:
+        return posts, why
+    diags = [why]
+    if md_fallback:
+        try:
+            posts2, d2 = jina_posts_multi(handle, timeout=min(timeout, 25))
+            diags.append(d2[-140:])
+            if posts2:
+                return posts2, " | ".join(diags)
+        except Exception as e:
+            diags.append("md 兜底异常 %s" % str(e)[:50])
+    return [], " | ".join(diags)
+
+
 def kol_round(st):
     if not KOL:
         return 0
@@ -547,15 +696,24 @@ def kol_round(st):
             why = "直连 " + str(e)[:40]
 
         if not posts:
-            # GitHub 在美国，x.com 直接 403（IP 封锁）—— 换阅读代理再试一次。
-            # 这条路径拿不到点赞数，但推文 ID 与正文是真的，去重和打分照常。
+            # GitHub 在美国，x.com 直接 403（IP 封锁）。先走 syndication ——
+            # 它带真实点赞数，「扩散」那项打分才算得出来（旧 markdown 路永远 likes=0）。
+            try:
+                posts, sd = syndication_posts(k["h"], timeout=40)
+                if posts:
+                    print("  %s 直连不行（%s），改走 syndication，拿到 %d 条（%s）"
+                          % (k["h"], why, len(posts), sd))
+            except Exception as e2:
+                fails[k["h"]] = "%s；syndication %s" % (why, str(e2)[:55])
+
+        if not posts:
             try:
                 posts = jina_posts(k["h"])
                 if posts:
-                    print("  %s 直连不行（%s），改走阅读代理，拿到 %d 条"
-                          % (k["h"], why, len(posts)))
-            except Exception as e2:
-                fails[k["h"]] = "%s；代理 %s" % (why, str(e2)[:55])
+                    print("  %s syndication 也没拿到，退回阅读代理，%d 条"
+                          % (k["h"], len(posts)))
+            except Exception as e3:
+                fails[k["h"]] = "%s；代理也不通 %s" % (why, str(e3)[:50])
                 continue
 
         if not posts:
@@ -644,9 +802,9 @@ def vip_down_alert(st):
 def vip_round(st):
     """熬鹰资本：每发一条新推就直接推手机，不看分数、不筛内容、不设冷却。"""
     posts, why, diag = [], "", ""
-    # GitHub 在美国，x.com 直连必回 403 —— 走阅读代理，多入口依次试。
+    # GitHub 在美国，x.com 直连必回 403 —— 走 syndication，拿不到再退代理。
     try:
-        posts, diag = jina_posts_multi(VIP_HANDLE)
+        posts, diag = twitter_posts(VIP_HANDLE, timeout=45)
         if not posts:
             print("  [特别关注] 通道体检：%s" % diag[:520])
     except Exception as e:
@@ -763,78 +921,160 @@ EDGAR_WATCH = [
     ("HOOD", "Robinhood", "0001783879"),
     ("TSM", "台积电", "0001046179"),
 ]
-EDGAR_FEED = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent"
-              "&type=8-K&company=&dateb=&owner=include&count=100&output=atom")
-# SEC 明确要求客户端自报身份，用浏览器 UA 会被判成滥用直接 403
-EDGAR_UA = ("MessageRadar/1.0 (personal market news monitor; "
-            "https://github.com/liomaoxiao/radar)")
-_CIK_MAP = {cik: (tk, nm) for tk, nm, cik in EDGAR_WATCH}
-_RE_CIK = re.compile(r"\((\d{10})\)")
-_RE_8K_HEAD = re.compile(r"^\s*8-K\s*-\s*", re.I)
+# SEC 直连被 GitHub 的 IP 段整体封了 —— data.sec.gov / efts.sec.gov /
+# browse-edgar / company_tickers 全是 403，换成合规 UA 也一样（2026-12-09 实测）。
+# 改让 r.jina.ai 代打 data.sec.gov 的 submissions JSON：
+# 一家一个文件，含最近 1000 份 filing，form 类型和 8-K 的 items 编号都在里面。
+# 实测 NVDA 拿到 1000 条、TSLA 1001 条，159KB，一次就通。
+EDGAR_JSON = "https://r.jina.ai/https://data.sec.gov/submissions/CIK%s.json"
+EDGAR_BATCH = 4              # 每轮查几家；11 家全查会撞 jina 的速率限制
 EDGAR_MAX_PUSH = 3           # 单轮上限，防某天集体披露把手机刷爆
+
+# 8-K 的 Item 编号 = 这件事到底是什么。新闻稿只能猜，这个不会错。
+ITEM_DESC = {
+    "1.01": "签订重大协议",
+    "1.02": "终止重大协议",
+    "1.03": "破产 / 接管",
+    "2.01": "完成收购或处置",
+    "2.02": "业绩与财务数据",
+    "2.03": "新增重大财务义务",
+    "2.04": "触发加速到期",
+    "2.05": "退出 / 重组成本",
+    "2.06": "重大资产减值",
+    "3.01": "退市警告",
+    "3.02": "未注册证券销售",
+    "3.03": "证券持有人权利变更",
+    "4.01": "更换审计师",
+    "4.02": "此前财报不可靠",
+    "5.01": "控制权变更",
+    "5.02": "高管 / 董事变动",
+    "5.03": "章程或财年变更",
+    "7.01": "自愿披露（FD）",
+    "8.01": "其他重大事件",
+}
+# 这几项是「一把手出事 / 要死了」那一类，标题和音效都要区别对待
+ITEM_HOT = {"1.03", "2.06", "3.01", "4.02", "5.01", "5.02"}
+
+
+def _edgar_filings(cik, timeout=45):
+    """拿一家公司的 recent filings。失败返回 None（下一轮再来）。"""
+    try:
+        txt = _http_get(EDGAR_JSON % cik, timeout=timeout)
+    except Exception as e:
+        print("  [8-K] CIK%s 抓取失败：%s" % (cik, str(e)[:70]))
+        return None
+    i = txt.find('{"cik"')
+    if i < 0:
+        print("  [8-K] CIK%s 返回里没有 JSON 主体（%dB）" % (cik, len(txt)))
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(txt[i:])
+    except Exception as e:
+        print("  [8-K] CIK%s JSON 解析失败：%s" % (cik, str(e)[:60]))
+        return None
+    rec = ((obj.get("filings") or {}).get("recent")) or {}
+    forms = rec.get("form") or []
+    dates = rec.get("filingDate") or []
+    accs = rec.get("accessionNumber") or []
+    docs = rec.get("primaryDocument") or []
+    its = rec.get("items") or []
+    out = []
+    for k in range(len(forms)):
+        out.append({
+            "form": forms[k],
+            "date": dates[k] if k < len(dates) else "",
+            "acc": accs[k] if k < len(accs) else "",
+            "doc": docs[k] if k < len(docs) else "",
+            "items": its[k] if k < len(its) else "",
+        })
+    return out
+
+
+def _edgar_link(cik, acc, doc):
+    if not acc:
+        return ""
+    return "https://www.sec.gov/Archives/edgar/data/%s/%s/%s" % (
+        cik.lstrip("0"), acc.replace("-", ""), doc or "")
 
 
 def edgar_round(st):
-    raw = R.fetch(EDGAR_FEED, CFG, timeout=20, ua=EDGAR_UA)
-    if not raw:
-        # SEC 偶发 503/限流，不是故障，下一轮再来
-        print("  [8-K] 抓取失败，下一轮重试")
-        return 0
-    items = R.parse_rss(raw, {"name": "SEC EDGAR", "lang": "en", "kind": "rss"})
+    """8-K 直读。
+
+    为什么值得单独一环：8-K 是公司按法律必须交的原始文件，
+    CEO 离职(5.02)、破产(1.03)、重大协议(1.01) 都写在里面，
+    新闻稿是记者读完它才写的 —— 所以它永远更早。而且 items 编号
+    直接说明这是哪一类事，不用猜、不会被标题党带偏。
+
+    11 家全查太费（jina 有限速），每轮查 4 家按轮次错开，
+    11 轮一个循环 —— 也就是 11 轮里每家都会被查到 4 次，
+    平均 15~20 分钟覆盖一遍。8-K 是「4 个工作日内」的法定披露，
+    这个频率完全够。
+    """
     seen = set(st.setdefault("edgar_seen", []))
-
-    hits = []
-    for it in items:
-        title = it.get("title") or ""
-        m = _RE_CIK.search(title)
-        if not m or m.group(1) not in _CIK_MAP:
-            continue
-        key = it.get("link") or (title + "|" + str(it.get("pub")))
-        if key in seen:
-            continue
-        hits.append((key, _CIK_MAP[m.group(1)], title, it))
-
-    print("  [8-K] 最新提交 %d 份，命中关注名单 %d 份" % (len(items), len(hits)))
-
-    # 首轮只建基线：EDGAR 的「最新提交」里躺着几十份存量，不能一口气全推
-    if not st.get("edgar_ready"):
-        for key, _, _, _ in hits:
-            if key not in seen:
-                st["edgar_seen"].append(key)
-        st["edgar_ready"] = True
-        print("  [8-K] 首轮建基线，不补发存量")
-        return 0
+    checked = st.setdefault("edgar_checked", {})
+    n = len(EDGAR_WATCH)
+    start = (int(st.get("runs", 0)) * EDGAR_BATCH) % n
+    batch = [EDGAR_WATCH[(start + i) % n] for i in range(min(EDGAR_BATCH, n))]
 
     pushed = 0
-    for key, (tk, nm), title, it in hits:
-        if pushed >= EDGAR_MAX_PUSH:
-            break
-        clean = _RE_8K_HEAD.sub("", title).strip()
-        when = (it["pub"].astimezone(BJT).strftime("%m-%d %H:%M")
-                if it.get("pub") else "")
-        body = "\n".join([
-            "📄 %s %s 递交 8-K（法定重大事项披露）" % (tk, nm),
-            clean,
-            "",
-            "为什么快：8-K 是公司必须交的原始文件 —— CEO 离职(5.02)、破产(1.03)、"
-            "重大协议(1.01) 都写在这里，新闻稿是记者读完它才写的。",
-            ("⏰ %s（北京）" % when) if when else "",
-            it.get("link") or "",
-        ]).strip()
-        okk, msg = R.bark_push(CFG, "📄 %s · 8-K 披露" % tk, body,
-                               "timeSensitive", "bell", "SEC 8-K",
-                               it.get("link") or None)
-        print("  [8-K] %s %s -> %s" % (tk, clean[:36],
-                                       "成功" if okk else "失败 " + str(msg)[:50]))
-        if not okk:
-            break                      # 失败不记 seen，下一轮重试
-        st["edgar_seen"].append(key)
-        seen.add(key)
-        pushed += 1
+    ok_n = 0
+    for tk, nm, cik in batch:
+        rows = _edgar_filings(cik)
+        if rows is None:
+            continue
+        ok_n += 1
+        eightk = [r for r in rows if r["form"].upper().startswith("8-K")]
+        first_time = tk not in checked
+        checked[tk] = int(time.time())
+        if first_time:
+            # 第一次看这家：存量全记 seen，一份都不补发
+            for r in eightk:
+                key = r["acc"] or (tk + "|" + r["date"])
+                if key not in seen:
+                    seen.add(key)
+                    st["edgar_seen"].append(key)
+            print("  [8-K] %s 首次接入，记下 %d 份存量（不补发）" % (tk, len(eightk)))
+            continue
+
+        for r in eightk:
+            if pushed >= EDGAR_MAX_PUSH:
+                break
+            key = r["acc"] or (tk + "|" + r["date"])
+            if key in seen:
+                continue
+            codes = [c.strip() for c in (r["items"] or "").split(",") if c.strip()]
+            desc = "、".join("%s %s" % (c, ITEM_DESC.get(c, "")) for c in codes).strip()
+            hot = any(c in ITEM_HOT for c in codes)
+            link = _edgar_link(cik, r["acc"], r["doc"])
+            body = "\n".join([
+                "📄 %s %s 递交 8-K（法定重大事项披露）" % (tk, nm),
+                ("🏷 " + desc) if desc else "",
+                ("📅 " + r["date"]) if r["date"] else "",
+                "",
+                "为什么快：这是公司自己交的原始文件，新闻稿是记者读完它才写的。",
+                link,
+            ]).strip()
+            okk, msg = R.bark_push(
+                CFG,
+                "📄 %s · %s" % (tk, desc[:24] or "8-K 披露"),
+                body,
+                "timeSensitive" if hot else "active",
+                "alarm" if hot else "bell",
+                "SEC 8-K", link or None)
+            print("  [8-K] %s %s -> %s" % (tk, (desc or r["date"])[:36],
+                                           "成功" if okk else "失败 " + str(msg)[:50]))
+            if not okk:
+                break                  # 失败不记 seen，下一轮重试
+            seen.add(key)
+            st["edgar_seen"].append(key)
+            pushed += 1
+
+    print("  [8-K] 查 %d 家（%s）成功 %d，推送 %d"
+          % (len(batch), ",".join(t[0] for t in batch), ok_n, pushed))
 
     # 别让列表无限长
-    if len(st["edgar_seen"]) > 600:
-        st["edgar_seen"] = st["edgar_seen"][-400:]
+    if len(st["edgar_seen"]) > 900:
+        st["edgar_seen"] = st["edgar_seen"][-600:]
     return pushed
 
 
@@ -915,8 +1155,7 @@ def squawk_round(st):
         if pushed >= SQUAWK_MAX_PUSH:
             break
         try:
-            posts, diag = jina_posts_multi(handle, timeout=18,
-                                           targets=JINA_TARGETS[:2])
+            posts, diag = twitter_posts(handle, timeout=40)
         except Exception as e:
             print("  [抢发] @%s 异常：%s" % (handle, str(e)[:70]))
             continue
