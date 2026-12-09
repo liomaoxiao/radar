@@ -153,5 +153,14 @@ def main():
     print("\n=========== 5. 美股时段行 ===========")
     print("  " + G.R.market_footer())
 
+    # 前面四段都在证明「X 官方/半官方通道只给热门旧数据」，
+    # 这一段是解法：公开 Nitter 镜像走的是自己的 session，给严格时间序。
+    print("\n=========== 6. X 镜像实例（拿「最新」的唯一免费办法） ===========")
+    try:
+        import probe_mirror
+        probe_mirror.main()
+    except Exception as e:
+        print("  镜像体检异常：%s" % str(e)[:200])
+
 
 main()
