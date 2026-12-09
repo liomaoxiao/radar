@@ -1073,6 +1073,86 @@ def vip_round(st):
 
 
 # ============================================================
+# 手动推几条（验证「到底能不能推出来」）
+# ------------------------------------------------------------
+# 为什么要有这个：
+#   正式轮次只推「水位之后的新推」——水位正常时，一轮就是 0 条，
+#   想确认通道好不好，就只能干等。这个开关让你随时点一次看真实效果。
+#
+# 怎么用：
+#   仓库根目录改一个 DEMO_N 文件，内容是「条数:标记」，比如 5:1209a
+#   下一轮跑到这里，就把熬鹰最新 5 条原样推手机，并记住这个标记。
+#   同一个标记只推一次；想再看一次，把标记改掉（1209a → 1209b）。
+#
+# 为什么不碰 vip_max_id：
+#   这是「演示」，不是「消费消息」。水位一动不动，
+#   正式轮次该推什么还推什么，两边互不干扰。
+# ============================================================
+def demo_round(st):
+    path = os.path.join(HERE, "DEMO_N")
+    if not os.path.exists(path):
+        return 0
+    try:
+        raw = open(path, "r", encoding="utf-8").read().strip()
+    except Exception:
+        return 0
+    if not raw:
+        return 0
+    n_s, _, tag = raw.partition(":")
+    try:
+        n = max(1, min(10, int(n_s or "5")))
+    except ValueError:
+        n = 5
+    tag = (tag or raw).strip()
+    if st.get("demo_tag") == tag:
+        print("  [手动] 标记 %s 已经推过了，跳过" % tag)
+        return 0
+
+    posts, diag = jina_posts_multi(VIP_HANDLE, timeout=25)
+    print("  [手动] 标记 %s，抓 %d 条（%s）" % (tag, len(posts), diag[-200:]))
+    if not posts:
+        return 0
+
+    rows = []
+    for p in posts:
+        try:
+            rows.append((int(p["id"]), p))
+        except (ValueError, TypeError, KeyError):
+            continue
+    if not rows:
+        return 0
+    rows.sort(key=lambda x: x[0])
+    picked = rows[-n:]
+    print("  [手动] 最新 ID %d，推 %d 条（%d~%d）"
+          % (rows[-1][0], len(picked), picked[0][0], picked[-1][0]))
+
+    pushed = 0
+    for iid, p in picked:
+        text = vip_clean(p.get("text", ""))
+        if not text:
+            text = "（这条只有图片或视频，点开看）"
+        ts = p.get("ts") or 0
+        when = (datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%m-%d %H:%M")
+                if ts else "刚刚")
+        kind = "转推" if p.get("is_rt") else "新推"
+        okk, msg = R.bark_push(
+            CFG, "🦅 %s · %s" % (VIP_NAME, kind),
+            "%s\n\n🕐 %s · 点通知打开原推" % (text, when),
+            "timeSensitive", "bell", VIP_NAME,
+            "https://x.com/%s/status/%s" % (VIP_HANDLE, iid))
+        print("  [手动] 推文 %d -> %s"
+              % (iid, "成功" if okk else "失败 " + str(msg)[:50]))
+        if okk:
+            pushed += 1
+        time.sleep(1.2)
+
+    st["demo_tag"] = tag
+    save_state(st)
+    print("  [手动] 完成 %d / %d 条" % (pushed, len(picked)))
+    return pushed
+
+
+# ============================================================
 # 四、SEC 8-K 直读（「CEO 出事」最快的源）
 # ------------------------------------------------------------
 # 为什么不看新闻看 8-K：
@@ -1518,7 +1598,8 @@ def main():
     total = 0
     for name, fn in (("日历", cal_round), ("新闻", news_round),
                      ("8-K", edgar_round), ("抢发", squawk_round),
-                     ("大V", kol_round), ("特别关注", vip_round)):
+                     ("大V", kol_round), ("特别关注", vip_round),
+                     ("手动", demo_round)):
         try:
             total += fn(st) or 0
         except Exception:
