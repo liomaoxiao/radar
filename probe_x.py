@@ -8,6 +8,7 @@
   4. SEC 8-K 逐家查
 """
 import json
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -78,8 +79,31 @@ def part0():
             print("  %-14s 失败：%s" % (h, str(e)[:120]))
 
 
+def part_tg():
+    """备选通道：Telegram 公开频道预览页（不用登录，Actions 能访问）。
+    Tree News 在 TG 上是原生发布，比 X 还早；Walter Bloomberg 看有没有人转。"""
+    print("\n\n=========== TG 公开频道（X 拿不到真时间序时的备选） ===========")
+    for ch in ("TreeNewsFeed", "walterbloomberg", "WalterBloombergNews",
+               "DeItaone", "tree_news"):
+        url = "https://t.me/s/%s" % ch
+        try:
+            html = G._http_get(url, timeout=20, retries=1)
+        except Exception as e:
+            print("  %-20s 打不开：%s" % (ch, str(e)[:90]))
+            continue
+        msgs = html.count('class="tgme_widget_message_text')
+        times = re.findall(r'datetime="([0-9T:+\-]+)"', html)
+        title = ""
+        m = re.search(r'<meta property="og:title" content="([^"]*)"', html)
+        if m:
+            title = m.group(1)[:40]
+        print("  %-20s %6dB  消息 %3d 条  最后 %s  [%s]"
+              % (ch, len(html), msgs, (times[-1] if times else "-"), title))
+
+
 def main():
     part0()
+    part_tg()
 
     print("\n=========== 1. 直连 x.com 的 guest GraphQL ===========")
     try:
