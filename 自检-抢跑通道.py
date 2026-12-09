@@ -143,14 +143,25 @@ ck("gql 转推标记", any(p["is_rt"] for p in _u))
 ck("gql 按时间倒序", bool(_u) and _u[0]["ts"] >= _u[-1]["ts"])
 ck("gql 空回包不崩", G.parse_usertweets({}, "x") == [])
 
-# 三级降级顺序：gql -> syndication -> markdown
+# 降级顺序：镜像 -> gql -> syndication -> markdown
 _ox, _os2, _om2 = G.x_timeline, G.syndication_posts, G.jina_posts_multi
+_oxm = G.XM.timeline
 try:
+    # 镜像通：后面几级一个都不许碰。gql 是热度序，混进来会把旧推送进时间线
+    G.XM.timeline = lambda h, **kw: (
+        [{"id": "9", "text": "m", "ts": 9, "likes": 5}], "teapawt 1条")
+    G.x_timeline = lambda h, count=40: ([], "不该被调用")
+    G.syndication_posts = lambda h, timeout=45: ([], "不该被调用")
+    G.jina_posts_multi = lambda h, timeout=25, targets=None: ([], "不该被调用")
+    _pm, _ = G.twitter_posts("DeItaone")
+    ck("镜像通时直接用，不打 gql/代理", len(_pm) == 1 and _pm[0]["id"] == "9", _pm)
+
+    G.XM.timeline = lambda h, **kw: ([], "镜像全挂")
     G.x_timeline = lambda h, count=40: ([{"id": "0", "text": "z", "ts": 3}], "gql ok")
     G.syndication_posts = lambda h, timeout=45: ([], "不该被调用")
     G.jina_posts_multi = lambda h, timeout=25, targets=None: ([], "不该被调用")
     _p0, _ = G.twitter_posts("DeItaone")
-    ck("gql 通时不再打 jina", len(_p0) == 1 and _p0[0]["id"] == "0", _p0)
+    ck("镜像挂、gql 通时用 gql", len(_p0) == 1 and _p0[0]["id"] == "0", _p0)
 
     G.x_timeline = lambda h, count=40: ([], "gql 空")
     G.syndication_posts = lambda h, timeout=45: (
@@ -169,6 +180,7 @@ try:
     ck("全挂时返回空且带诊断", _pn == [] and _dn, _dn)
 finally:
     G.x_timeline, G.syndication_posts, G.jina_posts_multi = _ox, _os2, _om2
+    G.XM.timeline = _oxm
 
 
 # ============================================================

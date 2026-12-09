@@ -29,6 +29,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import xmirror as XM          # X 镜像通道（拿「最新」的唯一免费办法）
+
+# xmirror 的实例健康记忆挂在这上面，由 main() 注入本轮 state，
+# 这样「哪个域名好用」能跨轮记住，不用每轮重新撞一遍墙。
+XM_ST = {}
+
 # 核心模块在云端用英文文件名（radar_core.py），
 # 避免中文文件名在 GitHub / Ubuntu 上引起编码问题。
 # 本地那份 消息雷达.py 内容完全一致，改任意一份都请同步另一份。
@@ -787,18 +793,31 @@ def twitter_posts(handle, timeout=45, md_fallback=True, use_jina=True,
                   prefer_syn=False):
     """X 推文统一入口。
 
-    prefer_syn=True（特别关注 / 抢发用）—— 让 syndication 打头，gql 只做补充：
-      syndication 给的是**严格时间序**，最新推一定在最前面；
-      gql 一次给一百多条，可它的时间线是**按热度排的**：
-      实测 DeItaone 的 gql 最新一条停在 2025-11（100 条横跨 2021~2025），
-      TreeNews 的 21 条横跨 38 天。拿它的最大 ID 当水位，会永久卡死 ——
-      「抓到 100 条、待推 0 条、日志一声不响」就是这么来的。
-      gql 仍然要抓，因为它带真实点赞数，而且条数多，适合补历史/建基线。
+    ① 镜像（teapawt 系，Nitter 同构）—— 首选，也是目前唯一真正能用的
+       X 对未登录访客只给「热门样本」，这是熬鹰 / DeItaone 通道
+       「抓得到但抓到的全是旧推」的根因。公开镜像站走的是它自己的
+       session，返给的是严格时间序，还带推文 ID、精确到分钟、
+       点赞/转推/浏览。实测 2026-12-09：@unusual_whales 延迟 32 分钟，
+       @elonmusk 延迟 2 小时 —— 够用了。
 
-    prefer_syn=False（大V 打分用）—— 保持原样：gql 优先，挂了再降级。
-      大V 要走分数，需要 likes；gql 一条就带全，没必要每轮多打一次 jina。
+    ② gql：条数多、带点赞，但时间线按热度排（DeItaone 最新停在 2025-11，
+       100 条横跨 2021~2025）。只当镜像全挂时的备用，不能拿它定水位。
+
+    ③ syndication：时间序，但对大号只给热门；吃 jina 额度。垫底。
     """
     diags = []
+
+    # ① 镜像 —— 一页 20 条足够，直接用，不跟 gql 混。
+    # 混进来反而把半年前的推塞进时间线，水位判断会被这些旧 ID 搅乱。
+    try:
+        m, dm = XM.timeline(handle, st=XM_ST, timeout=min(timeout, 20),
+                            cfg=CFG)
+        if m:
+            return m, "镜像 " + dm
+        diags.append("镜像 " + dm)
+    except Exception as e:
+        diags.append("镜像 %s" % str(e)[:70])
+
     posts = []
 
     if prefer_syn and use_jina:
@@ -1680,6 +1699,8 @@ def main():
         return 2
 
     st = load_state()
+    global XM_ST
+    XM_ST = st              # xmirror 用它记「哪个镜像域名还活着 / 谁在冷却」
     was_baseline = not bool(st.get("baseline"))   # 本轮是不是「首轮建基线」
     st["runs"] = int(st.get("runs", 0)) + 1
     print("=" * 56)

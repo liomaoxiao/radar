@@ -46,25 +46,23 @@ from datetime import datetime, timezone
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-# 实例池：按 uptime 监测（status.d420.de，2026-11-30）和实测可用性排序。
-# 每轮只试前几个，失败进冷却 —— 不指望某一个永远活着，指望「总有一个活着」。
+# 实例池。2026-12-09 在 GitHub Actions（美国 IP）上实测的结果：
+#   · teapawt 系（含 nitter.cf，官方说同站）：20 条，给的是严格时间序，0.4~0.6 秒
+#   · 原生 nitter 实例：403 / 429 / Cloudflare challenge / 返回空壳，基本全军覆没
+# 所以 teapawt 系排前面，原生实例只当「万一哪天镜像站集体出事」的垫背，
+# 代价只是失败那一次多等几秒超时。
 INSTANCES = [
-    "teapawt.org",              # 实测最新时间序，SSR，无 CF
+    "teapawt.org",
+    "nitter.cf",
     "teapawt.net",
     "teapaw.org",
-    "nitter.netbub.com",        # US 97%
-    "nitter.click",             # US 77%
-    "nitter.r4fo.com",          # NL 98%
-    "nitter.catsarch.com",      # US 74%
-    "nitter.mie.foundation",    # RU 96%
-    "shitter.thepixora.com",    # NL 93%
-    "nitter.mizuki.st",         # CA 89%
-    "nitter.femboy.delivery",   # SG 96%
-    "nitter.tiekoetter.com",    # DE 52%
-    "nitter.privacyredirect.com",
+    "nitter.mie.foundation",     # 同一份数据源，备用域名
+    "nitter.perennialte.ch",
+    "shitter.thepixora.com",
+    "nitter.netbub.com",
+    "nitter.r4fo.com",
+    "nitter.tiekoetter.com",
     "xnologin.com",
-    "nitter.xitter.cc",
-    "nohup.cz",
 ]
 
 COOL_SEC = 45 * 60          # 某个域名挂了，45 分钟内不再试它
@@ -191,21 +189,36 @@ def parse(html, handle=""):
 
 
 def _get(host, handle, timeout=15, cfg=None):
+    """抓一页。SSL 偶发 EOF（实测同一域名这次挂下次好），所以重试一次。
+
+    cfg 与 radar_core 一致：{"proxy": "http://127.0.0.1:7897"} 或 "off"。
+    """
     url = "https://%s/%s" % (host, handle.lstrip("@"))
-    req = urllib.request.Request(url, headers={
-        "User-Agent": UA,
-        "Accept": "text/html,application/xhtml+xml",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip",
-    })
-    opener = (urllib.request.build_opener(
-        urllib.request.ProxyHandler(cfg["proxy"]) if cfg and cfg.get("proxy")
-        else urllib.request.ProxyHandler({}))) 
-    with opener.open(req, timeout=timeout) as r:
-        raw = r.read()
-        if r.headers.get("Content-Encoding") == "gzip":
-            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
-        return raw.decode("utf-8", "ignore")
+    proxy = ((cfg or {}).get("proxy") or "").strip()
+    if proxy and proxy.lower() != "off":
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    last = None
+    for i in range(2):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Encoding": "gzip",
+            })
+            with opener.open(req, timeout=timeout) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
+                return raw.decode("utf-8", "ignore")
+        except Exception as e:
+            last = e
+            if i == 0:
+                time.sleep(0.8)
+    raise last
 
 
 def order(st, host):
