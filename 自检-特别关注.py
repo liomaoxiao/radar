@@ -12,6 +12,7 @@
   · 一轮里冒出很多条时，剩下的要留给下一轮，不能丢
 """
 import os
+import time
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -130,7 +131,10 @@ def fake_push(cfg, title, body, level="active", sound="bell", group="", url=None
 G.R.bark_push = fake_push
 G.CFG["proxy"] = "off"
 CUR = [POSTS]
-G.jina_posts_multi = lambda handle, timeout=20: (CUR[0], "mock")
+G.jina_posts_multi = lambda handle, timeout=20, targets=None: (CUR[0], "mock")
+# vip_round 现在走 twitter_posts（syndication 优先），两个都 mock 掉，
+# 不然自检会真的去打 r.jina.ai，跑一次要等半分钟还看天气。
+G.twitter_posts = lambda handle, timeout=45, md_fallback=True: (CUR[0], "mock")
 
 
 def state():
@@ -245,6 +249,32 @@ CUR[0] = [post(int(st["vip_max_id"]) + 10, "通道恢复了")]
 G.vip_round(st)
 ck(st["vip_fail"] == 0, "通道恢复后失败计数清零")
 ck(st["vip_last_ok"] > 0, "记下最近一次成功抓到推文的时间")
+
+# ---- 9.6 断太久才恢复：不许把旧推一股脑补发 ----
+# 通道从「拿不到」变成「拿到 100 条」的那一刻，如果照 ID 升序补，
+# 手机会炸出一堆几小时前最旧的推 —— 这是体验最差的一种失败。
+st = state()
+st["vip_ready"] = True
+st["vip_max_id"] = "2130000000000000000"
+st["vip_last_ok"] = int(time.time()) - 3 * 3600     # 三小时前
+PUSHES.clear()
+CUR[0] = [post(2130000000000000001), post(2130000000000000002)]
+n = G.vip_round(st)
+ck(n == 1 and len(PUSHES) == 1, "断 3 小时恢复：只发一条（实际 %d 条）" % len(PUSHES))
+ck(bool(PUSHES) and "恢复" in PUSHES[0]["title"],
+   "发的是「通道恢复」而不是旧推")
+ck(st["vip_max_id"] == "2130000000000000002",
+   "水位直接跳到最新，旧推不补（实际 %s）" % st["vip_max_id"])
+
+# 断得不久（5 分钟）属正常抖动 -> 照常补发
+st = state()
+st["vip_ready"] = True
+st["vip_max_id"] = "2130000000000000000"
+st["vip_last_ok"] = int(time.time()) - 300
+PUSHES.clear()
+CUR[0] = [post(2130000000000000001), post(2130000000000000002)]
+n = G.vip_round(st)
+ck(n == 2 and len(PUSHES) == 2, "断 5 分钟恢复：正常补发（实际 %d）" % n)
 
 # ---- 10. main 确实挂上了这一环 ----
 src = open(os.path.join(HERE, "gh_radar.py"), "r", encoding="utf-8").read()

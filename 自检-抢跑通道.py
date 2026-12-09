@@ -10,6 +10,7 @@
 跑法：python 自检-抢跑通道.py
 """
 import sys
+import json
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, ".")
@@ -78,7 +79,100 @@ for t in QUIET:
     ck("不推 %s" % t[:52], not go, "却判 %s/%s" % (go, level))
 
 # ============================================================
-sec("三、SEC 8-K：只认 CIK，首轮建基线，不补发存量")
+sec("三、syndication 解析：从 __NEXT_DATA__ 里挖推文")
+# ============================================================
+# 样本照真实结构写：X 给嵌入式时间线用的 JSON，推文本体在
+# entries[].content.tweet 里，字段是 id_str / full_text / created_at。
+SAMPLE = (
+    '<html><body><script id="__NEXT_DATA__" type="application/json">'
+    '{"props":{"pageProps":{"timeline":{"entries":['
+    '{"type":"tweet","content":{"tweet":{"id_str":"1866000000000000001",'
+    '"full_text":"JUST IN: Binance halts withdrawals after exploit",'
+    '"created_at":"2026-12-09T02:30:00.000Z","favorite_count":1280,'
+    '"retweet_count":300,"reply_count":44,"quote_count":12,'
+    '"user":{"screen_name":"DeItaone","name":"Walter Bloomberg"}}}},'
+    '{"type":"tweet","content":{"tweet":{"id_str":"1866000000000000002",'
+    '"full_text":"RT @someone: hello there","created_at":"2026-12-09T02:25:00.000Z",'
+    '"favorite_count":3,"user":{"screen_name":"DeItaone","name":"Walter Bloomberg"},'
+    '"retweeted_status":{"id_str":"1"}}}}'
+    ']}}}}</script></body></html>'
+)
+_p = G.parse_syndication(SAMPLE, "DeItaone")
+ck("挖出 2 条", len(_p) == 2, len(_p))
+ck("带真实点赞数（旧的 markdown 路永远是 0）", bool(_p) and _p[0]["likes"] == 1280,
+   _p and _p[0]["likes"])
+ck("ts 是毫秒", bool(_p) and _p[0]["ts"] > 10 ** 12, _p and _p[0]["ts"])
+ck("转推被标出来", any(p["is_rt"] for p in _p))
+ck("按时间倒序", bool(_p) and _p[0]["ts"] >= _p[-1]["ts"])
+ck("没有 __NEXT_DATA__ 返回空", G.parse_syndication("<html></html>") == [])
+ck("非法 JSON 不崩", G.parse_syndication(
+    '<script id="__NEXT_DATA__">{not json</script>') == [])
+
+# 兜底顺序：syndication 不通时必须退回 markdown，不能整轮空手
+# UserTweets 的 GraphQL 回包结构（照真实形状缩样）
+UT = {
+    "data": {"user": {"result": {"timeline_v2": {"timeline": {"instructions": [
+        {"type": "TimelineAddEntries", "entries": [
+            {"entryId": "tweet-1866000000000000001",
+             "content": {"itemContent": {"tweet_results": {"result": {
+                 "__typename": "Tweet",
+                 "rest_id": "1866000000000000001",
+                 "legacy": {
+                     "full_text": "JUST IN: Binance halts withdrawals after exploit",
+                     "created_at": "Wed Dec 09 02:30:00 +0000 2026",
+                     "favorite_count": 1280, "retweet_count": 300,
+                     "reply_count": 44, "quote_count": 12}}}}}},
+            {"entryId": "tweet-1866000000000000002",
+             "content": {"itemContent": {"tweet_results": {"result": {
+                 "__typename": "Tweet",
+                 "rest_id": "1866000000000000002",
+                 "legacy": {
+                     "full_text": "RT @someone: hello there",
+                     "created_at": "Wed Dec 09 02:25:00 +0000 2026",
+                     "favorite_count": 3,
+                     "retweeted_status_id_str": "999"}}}}}},
+            {"entryId": "cursor-bottom", "content": {"cursorType": "Bottom"}},
+        ]},
+    ]}}}}}
+}
+_u = G.parse_usertweets(UT, "DeItaone")
+ck("gql 挖出 2 条（光标不算）", len(_u) == 2, len(_u))
+ck("gql 带真实点赞数", bool(_u) and _u[0]["likes"] == 1280, _u and _u[0]["likes"])
+ck("gql 时间解析对（毫秒）", bool(_u) and _u[0]["ts"] > 10 ** 12, _u and _u[0]["ts"])
+ck("gql 转推标记", any(p["is_rt"] for p in _u))
+ck("gql 按时间倒序", bool(_u) and _u[0]["ts"] >= _u[-1]["ts"])
+ck("gql 空回包不崩", G.parse_usertweets({}, "x") == [])
+
+# 三级降级顺序：gql -> syndication -> markdown
+_ox, _os2, _om2 = G.x_timeline, G.syndication_posts, G.jina_posts_multi
+try:
+    G.x_timeline = lambda h, count=40: ([{"id": "0", "text": "z", "ts": 3}], "gql ok")
+    G.syndication_posts = lambda h, timeout=45: ([], "不该被调用")
+    G.jina_posts_multi = lambda h, timeout=25, targets=None: ([], "不该被调用")
+    _p0, _ = G.twitter_posts("DeItaone")
+    ck("gql 通时不再打 jina", len(_p0) == 1 and _p0[0]["id"] == "0", _p0)
+
+    G.x_timeline = lambda h, count=40: ([], "gql 空")
+    G.syndication_posts = lambda h, timeout=45: (
+        [{"id": "2", "text": "y", "ts": 2}], "synd ok")
+    _p2, _ = G.twitter_posts("DeItaone")
+    ck("gql 空时 syndication 顶上", len(_p2) == 1 and _p2[0]["id"] == "2", _p2)
+
+    G.syndication_posts = lambda h, timeout=45: ([], "jina 限流")
+    G.jina_posts_multi = lambda h, timeout=25, targets=None: (
+        [{"id": "1", "text": "x", "ts": 1}], "md ok")
+    _p1, _d1 = G.twitter_posts("DeItaone")
+    ck("前两条都挂时走 markdown", len(_p1) == 1 and _p1[0]["id"] == "1", _d1)
+
+    G.jina_posts_multi = lambda h, timeout=25, targets=None: ([], "md 空")
+    _pn, _dn = G.twitter_posts("DeItaone")
+    ck("全挂时返回空且带诊断", _pn == [] and _dn, _dn)
+finally:
+    G.x_timeline, G.syndication_posts, G.jina_posts_multi = _ox, _os2, _om2
+
+
+# ============================================================
+sec("四、SEC 8-K：只认 CIK，首轮建基线，不补发存量")
 # ============================================================
 ATOM = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -112,54 +206,72 @@ sent = []
 def fake_push(cfg, title, body, level="active", sound="bell", group="", url=None,
               footer=True):
     sent.append({"title": title, "body": body, "level": level,
-                 "group": group, "url": url})
+                 "sound": sound, "group": group, "url": url})
     return True, "ok"
 
 
+real_edgar = G._edgar_filings
 real_push = R.bark_push
-real_fetch = R.fetch
-R.bark_push = fake_push
 G_CFG_KEY = G.CFG.get("bark_key")
+R.bark_push = fake_push
 G.CFG["bark_key"] = "test"
 
+# EDGAR 现在是逐家查 data.sec.gov（走 jina 代理），测试里直接给假数据，
+# 不然每跑一次自检就要真的去打十几次网络请求。
+FILINGS = {
+    "0001045810": [   # NVDA
+        {"form": "8-K", "date": "2026-12-08", "acc": "0001045810-26-000001",
+         "doc": "nvda-8k.htm", "items": "5.02"},
+        {"form": "4", "date": "2026-12-08", "acc": "0001045810-26-000002",
+         "doc": "xslF345.xml", "items": ""},
+    ],
+    "0001318605": [   # TSLA
+        {"form": "8-K", "date": "2026-12-07", "acc": "0001318605-26-000001",
+         "doc": "tsla-8k.htm", "items": "2.02"},
+    ],
+}
+ONLY_FORM4 = [{"form": "4", "date": "2026-12-08", "acc": "x-1", "doc": "y.xml", "items": ""}]
+
 try:
-    # --- 首轮：只建基线 ---
-    R.fetch = lambda *a, **k: ATOM.encode("utf-8")
-    st = {"edgar_seen": [], "edgar_ready": False}
+    G._edgar_filings = lambda cik, timeout=45: list(FILINGS.get(cik, ONLY_FORM4))
+    st = {"edgar_seen": [], "edgar_checked": {}, "runs": 0}
     n = G.edgar_round(st)
-    ck("首轮不推", n == 0, "推了 %d" % n)
-    ck("首轮建了基线", st["edgar_ready"] is True)
-    ck("两条关注名单已入去重表", len(st["edgar_seen"]) == 2,
-       st["edgar_seen"])
-    ck("非关注名单被忽略",
-       all("999999" not in x for x in st["edgar_seen"]), st["edgar_seen"])
+    ck("首轮不推存量", n == 0, "推了 %d" % n)
+    ck("本轮查的每家都登记为已接入",
+   len(st["edgar_checked"]) == G.EDGAR_BATCH, list(st["edgar_checked"]))
+    ck("两家 8-K 进了去重表", len(st["edgar_seen"]) == 2, st["edgar_seen"])
 
-    # --- 第二轮：同一份 feed，不能重复推 ---
     sent.clear()
     n = G.edgar_round(st)
-    ck("同一份 feed 不重推", n == 0, "推了 %d" % n)
+    ck("同一份不重推", n == 0, "推了 %d" % n)
 
-    # --- 第三轮：两份都换了 accession（等于两家都交了新 8-K）---
-    R.fetch = lambda *a, **k: ATOM_NEW.encode("utf-8")
+    # NVDA 交了新的 8-K（Item 5.02 = 高管变动）
+    FILINGS["0001045810"] = [
+        {"form": "8-K", "date": "2026-12-09", "acc": "0001045810-26-000099",
+         "doc": "nvda-8k-new.htm", "items": "5.02"},
+    ] + [r for r in FILINGS["0001045810"]]
     sent.clear()
     n = G.edgar_round(st)
-    ck("新 8-K 都推出来", n == 2, "n=%d" % n)
+    ck("新 8-K 推出来", n == 1, "n=%d" % n)
     ck("标题带代码", bool(sent) and "NVDA" in sent[0]["title"], sent and sent[0]["title"])
-    ck("正文说明为什么快", bool(sent) and "8-K" in sent[0]["body"])
-    ck("带原文链接", bool(sent) and "sec.gov" in (sent[0]["url"] or ""))
-    ck("两家都在去重表里", len(st["edgar_seen"]) == 4, len(st["edgar_seen"]))
+    ck("标题带 Item 释义", bool(sent) and "高管" in sent[0]["title"],
+       sent and sent[0]["title"])
+    ck("5.02 用闹钟音效", bool(sent) and sent[0].get("sound") == "alarm",
+       sent and sent[0].get("sound"))
+    ck("正文带原始文件链接",
+       bool(sent) and "sec.gov/Archives" in (sent[0]["url"] or ""),
+       sent and sent[0]["url"])
 
-    # --- 抓取失败：不许崩，也不许吞掉基线 ---
-    R.fetch = lambda *a, **k: None
-    n = G.edgar_round(st)
-    ck("抓取失败安全返回", n == 0)
+    # 抓取全挂：不许崩，不许把已有的去重记录搞乱
+    before = len(st["edgar_seen"])
+    G._edgar_filings = lambda cik, timeout=45: None
+    ck("抓取失败安全返回", G.edgar_round(st) == 0)
+    ck("失败不动去重表", len(st["edgar_seen"]) == before)
 finally:
-    R.bark_push = real_push
-    R.fetch = real_fetch
-    G.CFG["bark_key"] = G_CFG_KEY or ""
+    G._edgar_filings = real_edgar
 
 # ============================================================
-sec("四、抢发通道：基线/去重/失败不丢")
+sec("五、抢发通道：基线/去重/失败不丢")
 # ============================================================
 POSTS = [
     {"id": "2130000000000000010", "text": "Good morning everyone", "ts": 1765300000000},
@@ -171,15 +283,15 @@ POSTS_NEW = [
 ]
 
 
-def fake_multi(handle, timeout=18, targets=None):
+def fake_multi(handle, timeout=45, md_fallback=True):
     return (POSTS_NEW if handle == "DeItaone" else []), "mock"
 
 
-real_multi = G.jina_posts_multi
+real_multi = G.twitter_posts
 R.bark_push = fake_push
 G.CFG["bark_key"] = "test"
 try:
-    G.jina_posts_multi = lambda h, timeout=18, targets=None: (POSTS, "mock")
+    G.twitter_posts = lambda h, timeout=45, md_fallback=True: (POSTS, "mock")
     st = {"sq_seen": [], "sq_max": {}}
     sent.clear()
     n = G.squawk_round(st)
@@ -187,7 +299,7 @@ try:
     ck("水位记到最新一条", st["sq_max"].get("DeItaone") == "2130000000000000020",
        st["sq_max"])
 
-    G.jina_posts_multi = fake_multi
+    G.twitter_posts = fake_multi
     st.pop("sq_baseline", None)
     sent.clear()
     n = G.squawk_round(st)
@@ -202,11 +314,11 @@ try:
     n = G.squawk_round(st)
     ck("重复轮不重推", n == 0, "推了 %d" % n)
 finally:
-    G.jina_posts_multi = real_multi
+    G.twitter_posts = real_multi
     R.bark_push = real_push
 
 # ============================================================
-sec("五、美股时段行：算得对")
+sec("六、美股时段行：算得对")
 # ============================================================
 # 2026-12 冬令时：北京 = 美东 + 13h
 CASES = [
@@ -248,7 +360,7 @@ ck("3 月第二个周日之后 -4",
    R._us_offset_hours(datetime(2026, 3, 10, tzinfo=timezone.utc)) == -4)
 
 # ============================================================
-sec("六、推送正文：时段行在，且校验码仍在最后")
+sec("七、推送正文：时段行在，且校验码仍在最后")
 # ============================================================
 body = R.push_body({"bark_sig": "雷达盾-7K3M"}, "测试正文", True)
 ck("正文含 ⏱ 时段行", "⏱" in body, body)

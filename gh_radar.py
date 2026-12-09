@@ -94,6 +94,7 @@ MAX_PUSH_PER_ROUND = 3      # 一轮最多推几条，防止刷屏
 VIP_HANDLE = "thankUcrypto"
 VIP_NAME = "熬鹰资本"
 VIP_MAX_PUSH = 5          # 单轮上限，防缓存异常把手机刷爆（正常一轮 0~1 条）
+VIP_GAP_SILENT = 2 * 3600  # 断这么久才恢复的，只报「回来了」，不补发旧推
 VIP_FAIL_ROUNDS = 12      # 连续 12 轮（约 50 分钟）抓不到推文 → 推一条断线提醒
 VIP_FAIL_COOLDOWN = 6 * 3600   # 同一个故障 6 小时内只提醒一次，不刷屏
 
@@ -845,37 +846,27 @@ def kol_round(st):
 
     for k in targets:
         posts, why = [], ""
-        try:
-            html = KOL.fetch_profile_html(k["h"], timeout=15, retries=1)
-            posts = KOL.parse_tweets(html)
-            if not posts:
-                why = "直连能连上但解析不到推文"
-        except Exception as e:
-            why = "直连 " + str(e)[:40]
-
-        if not posts:
-            # GitHub 在美国，x.com 直接 403（IP 封锁）。先走 syndication ——
-            # 它带真实点赞数，「扩散」那项打分才算得出来（旧 markdown 路永远 likes=0）。
+        px = (CFG.get("proxy") or "").strip()
+        # 直连只在配了代理（本机联调）时试；云端直连 x.com 必 403，白等 15 秒
+        if px.lower() not in ("", "off"):
             try:
-                posts, sd = syndication_posts(k["h"], timeout=40)
-                if posts:
-                    print("  %s 直连不行（%s），改走 syndication，拿到 %d 条（%s）"
-                          % (k["h"], why, len(posts), sd))
-            except Exception as e2:
-                fails[k["h"]] = "%s；syndication %s" % (why, str(e2)[:55])
+                html = KOL.fetch_profile_html(k["h"], timeout=15, retries=1)
+                posts = KOL.parse_tweets(html)
+                if not posts:
+                    why = "直连能连上但解析不到推文"
+            except Exception as e:
+                why = "直连 " + str(e)[:40]
 
         if not posts:
-            try:
-                posts = jina_posts(k["h"])
-                if posts:
-                    print("  %s syndication 也没拿到，退回阅读代理，%d 条"
-                          % (k["h"], len(posts)))
-            except Exception as e3:
-                fails[k["h"]] = "%s；代理也不通 %s" % (why, str(e3)[:50])
-                continue
+            # twitter_posts = 直连 gql → syndication → markdown，三级自己降级。
+            # gql 那条带真实点赞数，「扩散」这项打分才算得出来。
+            posts, why2 = twitter_posts(k["h"], timeout=40)
+            why = (why + "；" + why2) if why else why2
+            if posts:
+                print("  %s 走 gql，拿到 %d 条" % (k["h"], len(posts)))
 
         if not posts:
-            fails[k["h"]] = why + "；代理也没拿到推文"
+            fails[k["h"]] = why[:90]
             continue
         ok_n += 1
 
@@ -978,6 +969,7 @@ def vip_round(st):
     if not posts:
         print("  [特别关注] 本轮没抓到推文：%s" % (why[:130] or "所有入口都没吐出推文"))
         return vip_down_alert(st)
+    _prev_ok = int(st.get("vip_last_ok") or 0)   # 先记下「上次成功」是多久前
     st["vip_fail"] = 0                 # 通道正常，失败计数清零
     st["vip_last_ok"] = int(time.time())
     print("  [特别关注] @%s 抓到 %d 条（%s）"
@@ -1017,6 +1009,25 @@ def vip_round(st):
         return 1 if okk else 0
 
     base = int(st.get("vip_max_id") or 0)
+    now_ts = int(time.time())
+
+    # 通道断了很久才恢复时，主页上攒了一堆没见过的推。
+    # 这时候补发是最差的选择：手机会一次炸出几条几小时前的旧消息，
+    # 而且按 ID 升序补，补的还是最旧的那几条。直接跳到最新，只报一句「回来了」。
+    if _prev_ok and (now_ts - _prev_ok) > VIP_GAP_SILENT:
+        missed = sum(1 for iid, _ in ids if iid > base)
+        st["vip_max_id"] = str(top)
+        st["vip_last_ok"] = now_ts
+        okk, msg = R.bark_push(
+            CFG, "🔄 %s 通道恢复" % VIP_NAME,
+            "X 通道断了一阵刚恢复。这期间他发了 %d 条，不补发了"
+            "（补过来也全是几小时前的旧推，看了没用）。\n"
+            "从现在起的新推照常推送。" % missed,
+            "active", "bell", VIP_NAME, None)
+        print("  [特别关注] 断开 %d 分钟刚恢复，跳过补发，水位推到 %d"
+              % ((now_ts - _prev_ok) // 60, top))
+        return 1 if okk else 0
+
     pushed = 0
     for iid, p in ids:
         if iid <= base:
@@ -1255,7 +1266,8 @@ SQUAWK = [
     ("DeItaone", "Walter Bloomberg", "财经"),
     ("TreeNewsFeed", "Tree News", "币圈"),
 ]
-SQUAWK_MAX_PUSH = 2          # 单轮上限
+SQUAWK_MAX_PUSH = 2
+SQUAWK_GAP_SILENT = 3600  # 断 1 小时以上才恢复的，积压快讯直接跳过（过期就没价值）
 SQUAWK_ULTRA = re.compile(
     r"declares? war|invasion|nuclear (strike|attack|leak|plant)|airstrike|missile|"
     r"martial law|\bcoup\b|"
@@ -1333,10 +1345,20 @@ def squawk_round(st):
             continue
         ids.sort(key=lambda x: x[0])
         last = max(int(base.get(handle) or 0), 0)
+        prev_ok = int(st.get("sq_last_ok") or 0)
+        st["sq_last_ok"] = int(time.time())
 
         if st.get("sq_baseline") or last == 0:
             base[handle] = str(ids[-1][0])
             print("  [抢发] @%s 建基线 %s" % (handle, base[handle]))
+            continue
+
+        # 断开太久才恢复：积压的快讯已经没有时效价值了，直接跳到最新。
+        # 抢发通道的意义是「比新闻早几分钟」，补一条三小时前的头条没有任何用。
+        if prev_ok and (int(time.time()) - prev_ok) > SQUAWK_GAP_SILENT:
+            base[handle] = str(ids[-1][0])
+            print("  [抢发] @%s 断开 %d 分钟刚恢复，跳过积压"
+                  % (handle, (int(time.time()) - prev_ok) // 60))
             continue
 
         got = 0
