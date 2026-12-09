@@ -1,52 +1,47 @@
 # -*- coding: utf-8 -*-
 """
-通道体检 3：
-1) X —— syndication 直连 429 是 IP 限流，试试让 jina 的 IP 去打；
-   fxtwitter 只有用户信息、没有时间线，得另想办法。
-2) SEC —— jina 代理 data.sec.gov 已确认能拿到 159KB 完整 JSON，验证结构能否直接解析。
+通道体检 4 —— 专攻 X。三条路一次打穿：
+  A. jina 用 x-respond-with: html 拿 syndication 的原始 HTML（里面有 __NEXT_DATA__）
+  B. X 的 guest token 机制（activate.json + GraphQL UserByScreenName / UserTweets）
+  C. jina 对热门账号 vs 冷门账号的实际差别（判断是"缓存运气"还是"普遍不行"）
+外加：Google News when:1h 作为「抢发」的免费替代。
 """
 import time, json, re, gzip
-import urllib.request, urllib.error
+import urllib.request, urllib.error, urllib.parse
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+BEARER = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
+          "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
 
 
-def get(url, timeout=60, ua=UA):
-    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "*/*"})
+def req(url, headers=None, timeout=45, method="GET", data=None):
+    h = {"User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+    if headers:
+        h.update(headers)
+    r = urllib.request.Request(url, headers=h, method=method, data=data)
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-            return r.status, raw, time.time() - t0, None
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, raw, time.time() - t0, None, dict(resp.headers)
     except urllib.error.HTTPError as e:
         try:
             b = e.read()
         except Exception:
             b = b""
-        return e.code, b, time.time() - t0, "http"
+        return e.code, b, time.time() - t0, "http", dict(e.headers or {})
     except Exception as e:
-        return None, b"", time.time() - t0, str(e)[:100]
+        return None, b"", time.time() - t0, str(e)[:100], {}
 
 
-def report(name, url, probe=None):
-    st, raw, dt, err = get(url)
-    if st is None:
-        print("[ERR ] %-26s %5.1fs  %s" % (name, dt, err))
-        return b""
-    body = raw
+def dec(raw):
     if raw[:2] == b"\x1f\x8b":
         try:
-            body = gzip.decompress(raw)
+            return gzip.decompress(raw)
         except Exception:
-            pass
-    txt = body.decode("utf-8", "ignore")
-    print("[%s] %-26s %3d %7dB %5.1fs" % ("OK  " if st == 200 else "HTTP", name, st, len(raw), dt))
-    if probe:
-        probe(txt)
-    else:
-        print("       " + re.sub(r"\s+", " ", txt)[:200])
-    return body
+            return raw
+    return raw
 
 
 def sec(t):
@@ -55,73 +50,107 @@ def sec(t):
     print("=" * 74)
 
 
-def show_tweets(txt):
-    """syndication 页面里找推文痕迹"""
-    n = txt.count("full_text") + txt.count("TimelineTweet") + txt.count("tweet")
-    print("       长度 %d | 含 __NEXT_DATA__: %s | tweet 痕迹: %d" % (
-        len(txt), "__NEXT_DATA__" in txt, n))
-    m = re.findall(r'"full_text"\s*:\s*"(.{20,120}?)"', txt)
-    if m:
-        for s in m[:3]:
-            print("       推文> " + s[:110])
-    else:
-        print("       片段> " + re.sub(r"\s+", " ", txt)[:220])
-
-
-def show_fx(txt):
-    print("       片段> " + re.sub(r"\s+", " ", txt)[:400])
-
-
-def sec_json_probe(txt):
-    """jina 包了 markdown，把 JSON 主体挖出来看结构"""
-    i = txt.find('{"cik"')
-    if i < 0:
-        print("       没找到 JSON 主体；片段> " + re.sub(r"\s+", " ", txt)[:200])
-        return
-    # 尝试从 i 开始解析
-    dec = json.JSONDecoder()
-    try:
-        obj, end = dec.raw_decode(txt[i:])
-    except Exception as e:
-        print("       JSON 解析失败: %s | 片段> %s" % (str(e)[:60], txt[i:i+200]))
-        return
-    print("       解析成功：entity=%s cik=%s" % (obj.get("name"), obj.get("cik")))
-    rec = obj.get("filings", {}).get("recent", {})
-    forms = rec.get("form", [])
-    dates = rec.get("filingDate", [])
-    accs = rec.get("accessionNumber", [])
-    docs = rec.get("primaryDocument", [])
-    print("       filings.recent 共 %d 条；form 字段前 8 个：%s" % (len(forms), forms[:8]))
-    print("       最近 3 条：")
-    for k in range(min(3, len(forms))):
-        print("         %s | %s | %s | %s" % (forms[k], dates[k], accs[k], docs[k] if k < len(docs) else ""))
-
-
 def main():
     print("UTC", time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))
 
-    sec("一、让 jina 的 IP 去打 syndication（绕开 429）")
-    for h in ("DeItaone", "thankUcrypto", "TreeNewsFeed"):
-        report("jina+syndication " + h,
-               "https://r.jina.ai/https://syndication.twitter.com/srv/timeline-profile/screen-name/" + h,
-               show_tweets)
+    # ---------- A ----------
+    sec("A. jina 返回原始 HTML（x-respond-with: html）打 syndication")
+    for h in ("DeItaone", "zachxbt"):
+        url = "https://r.jina.ai/https://syndication.twitter.com/srv/timeline-profile/screen-name/" + h
+        st, raw, dt, err, hd = req(url, {"x-respond-with": "html"})
+        body = dec(raw).decode("utf-8", "ignore")
+        nxt = "__NEXT_DATA__" in body
+        ft = len(re.findall(r'"full_text"', body))
+        print("[%-4s] %-14s %3s %7dB %5.1fs NEXT_DATA=%s full_text=%d" % (
+            "OK" if st == 200 else "HTTP", h, st, len(raw), dt, nxt, ft))
+        if ft:
+            for m in re.findall(r'"full_text"\s*:\s*"(.{15,110}?)"', body)[:3]:
+                print("       推文> " + m[:100])
+        else:
+            print("       片段> " + re.sub(r"\s+", " ", body)[:170])
         time.sleep(1)
 
-    sec("二、syndication 其他变体（直连）")
-    report("synd-withTweets", "https://syndication.twitter.com/srv/timeline-profile/screen-name/DeItaone?withTweets=true&showReplies=false", show_tweets)
-    report("tweet-result", "https://cdn.syndication.twimg.com/tweet-result?id=1866000000000000000&lang=en", show_fx)
+    # ---------- B ----------
+    sec("B. guest token 路线")
+    st, raw, dt, err, _ = req("https://api.twitter.com/1.1/guest/activate.json",
+                              {"Authorization": "Bearer " + BEARER, "Content-Type": "application/json"},
+                              method="POST", data=b"")
+    print("[%-4s] activate          %3s %6dB %5.1fs  %s" % (
+        "OK" if st == 200 else "ERR", st, len(raw), dt, re.sub(r"\s+", " ", raw.decode("utf-8", "ignore"))[:150]))
+    guest = None
+    if st == 200:
+        try:
+            guest = json.loads(raw.decode()).get("guest_token")
+        except Exception:
+            pass
 
-    sec("三、第三方镜像")
-    report("twstalker", "https://twstalker.com/DeItaone", show_tweets)
-    report("jina+twstalker", "https://r.jina.ai/https://twstalker.com/DeItaone", show_tweets)
-    report("fxtwitter-status", "https://api.fxtwitter.com/thankUcrypto/status/1866000000000000000", show_fx)
+    if guest:
+        print("       拿到 guest_token: %s..." % guest[:12])
+        QIDS = {
+            "UserByScreenName": ["sLVLhk0bGj3MVFEKTdax1w", "1VOOyvKkiI3FMmkeDNxM9A", "qW5u-DAuXpMEG0nnrzvKdA"],
+            "UserTweets": ["E3opETHurmVJflFsUBVuUQ", "V7H0Ap3_Hh2FyS75OCDO3Q", "E2UBr5s8TdxB5E9Fzs1bJg"],
+        }
+        for qname, qids in QIDS.items():
+            for qid in qids:
+                if qname == "UserByScreenName":
+                    vars_ = json.dumps({"screen_name": "DeItaone"}, separators=(",", ":"))
+                    feats = "{}"
+                else:
+                    vars_ = json.dumps({"userId": "2704294333", "count": 20, "includePromotedContent": False,
+                                        "withQuickPromoteEligibilityTweetFields": False,
+                                        "withVoice": False, "withV2Timeline": True}, separators=(",", ":"))
+                    feats = json.dumps({
+                        "rpc_timeline_view_enabled": True, "responsive_web_graphql_timeline_navigation_enabled": True,
+                        "articles_preview_enabled": True, "longform_notetweets_consumption_enabled": True,
+                        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+                        "view_counts_everywhere_api_enabled": True,
+                        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+                    }, separators=(",", ":"))
+                url = ("https://x.com/i/api/graphql/%s/%s?variables=%s&features=%s"
+                       % (qid, qname, urllib.parse.quote(vars_), urllib.parse.quote(feats)))
+                st, raw, dt, err, _ = req(url, {
+                    "Authorization": "Bearer " + BEARER,
+                    "x-guest-token": guest,
+                    "Accept": "application/json",
+                    "Referer": "https://x.com/",
+                    "x-twitter-active-user": "yes",
+                    "x-twitter-client-language": "en",
+                })
+                body = dec(raw).decode("utf-8", "ignore")
+                ok = st == 200 and '"data"' in body
+                print("[%-4s] %-18s %-24s %3s %8dB %5.1fs %s" % (
+                    "OK" if ok else "HTTP", qname, qid, st, len(raw), dt,
+                    "" if ok else re.sub(r"\s+", " ", body)[:110]))
+                if ok:
+                    print("       >>> 成功！前 300 字: " + re.sub(r"\s+", " ", body)[:300])
+                    break
+                time.sleep(0.8)
+    else:
+        print("       没拿到 guest_token，这条路暂时走不通")
 
-    sec("四、SEC 结构验证（jina 代理 data.sec.gov）")
-    report("jina+data.sec NVDA", "https://r.jina.ai/https://data.sec.gov/submissions/CIK0001045810.json", sec_json_probe)
-    time.sleep(1)
-    report("jina+data.sec TSLA", "https://r.jina.ai/https://data.sec.gov/submissions/CIK0001318605.json", sec_json_probe)
+    # ---------- C ----------
+    sec("C. jina 抓热门 vs 冷门账号（判断是否只是缓存运气）")
+    for h in ("elonmusk", "zachxbt", "lookonchain", "DeItaone", "thankUcrypto"):
+        st, raw, dt, err, _ = req("https://r.jina.ai/https://x.com/" + h)
+        body = dec(raw).decode("utf-8", "ignore")
+        print("  %-14s %3s %7dB %5.1fs  %s" % (h, st, len(raw), dt,
+                                               re.sub(r"\s+", " ", body)[:110]))
+        time.sleep(0.8)
 
-    print("\n体检 3 结束")
+    # ---------- D ----------
+    sec("D. 抢发的免费替代：Google News 最近 1 小时")
+    for q in ("when:1h site:bloomberg.com", "when:1h site:reuters.com", "when:1h bitcoin OR crypto"):
+        url = ("https://news.google.com/rss/search?q=" + urllib.parse.quote(q)
+               + "&hl=en-US&gl=US&ceid=US:en")
+        st, raw, dt, err, _ = req(url)
+        body = dec(raw).decode("utf-8", "ignore")
+        items = len(re.findall(r"<item>", body))
+        print("  %-32s %3s %7dB 条数=%d" % (q, st, len(raw), items))
+        for t in re.findall(r"<title>(.*?)</title>", body)[1:3]:
+            print("       > " + re.sub(r"<[^>]+>", "", t)[:90])
+        time.sleep(1)
+
+    print("\n体检 4 结束")
 
 
 if __name__ == "__main__":
