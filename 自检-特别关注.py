@@ -134,7 +134,7 @@ CUR = [POSTS]
 G.jina_posts_multi = lambda handle, timeout=20, targets=None: (CUR[0], "mock")
 # vip_round 现在走 twitter_posts（syndication 优先），两个都 mock 掉，
 # 不然自检会真的去打 r.jina.ai，跑一次要等半分钟还看天气。
-G.twitter_posts = lambda handle, timeout=45, md_fallback=True: (CUR[0], "mock")
+G.twitter_posts = lambda handle, timeout=45, md_fallback=True, **kw: (CUR[0], "mock")
 
 
 def state():

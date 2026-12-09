@@ -782,41 +782,58 @@ def syndication_posts(handle, timeout=45):
     return [], "syndication %dB/0条" % len(html)
 
 
-def twitter_posts(handle, timeout=45, md_fallback=True, use_jina=True):
-    """X 推文统一入口，三级降级：
+def twitter_posts(handle, timeout=45, md_fallback=True, use_jina=True,
+                  prefer_syn=False):
+    """X 推文统一入口。
 
-    ① 直连 x.com 的 guest GraphQL —— 不占 jina 额度，首选
-    ② jina + syndication —— queryId 被 X 改掉时顶上
-    ③ jina + markdown —— 最后兜底，拿不到点赞数但至少有条目
+    prefer_syn=True（特别关注 / 抢发用）—— 让 syndication 打头，gql 只做补充：
+      syndication 给的是**严格时间序**，最新推一定在最前面；
+      gql 一次给一百多条，可它的时间线是**按热度排的**：
+      实测 DeItaone 的 gql 最新一条停在 2025-11（100 条横跨 2021~2025），
+      TreeNews 的 21 条横跨 38 天。拿它的最大 ID 当水位，会永久卡死 ——
+      「抓到 100 条、待推 0 条、日志一声不响」就是这么来的。
+      gql 仍然要抓，因为它带真实点赞数，而且条数多，适合补历史/建基线。
 
-    三级都留着不是啰嗦：这三条路挂的方式完全不一样
-    （X 改 queryId / jina 限流 / x.com 封 IP），
-    任何一条单挂的时候，另外两条还能让这一轮有东西可推。
+    prefer_syn=False（大V 打分用）—— 保持原样：gql 优先，挂了再降级。
+      大V 要走分数，需要 likes；gql 一条就带全，没必要每轮多打一次 jina。
     """
     diags = []
+    posts = []
+
+    if prefer_syn and use_jina:
+        s, why = syndication_posts(handle, timeout=timeout)
+        diags.append(why)
+        if s:
+            posts = list(s)
+
     try:
-        posts, d = x_timeline(handle, count=40)
-        if posts:
-            return posts, d
+        g, d = x_timeline(handle, count=40)
         diags.append(d)
+        if g:
+            have = set(str(p["id"]) for p in posts)
+            posts += [p for p in g if str(p["id"]) not in have]
     except Exception as e:
         diags.append("gql %s" % str(e)[:60])
 
-    if use_jina:
-        posts, why = syndication_posts(handle, timeout=timeout)
-        if posts:
-            return posts, " | ".join(diags + [why])
+    if posts:
+        return posts, " | ".join(x for x in diags if x)
+
+    # 两路都空：再各降一级
+    if not prefer_syn and use_jina:
+        s, why = syndication_posts(handle, timeout=timeout)
         diags.append(why)
+        if s:
+            return s, " | ".join(x for x in diags if x)
 
     if use_jina and md_fallback:
         try:
             posts2, d2 = jina_posts_multi(handle, timeout=min(timeout, 25))
             diags.append(d2[-120:])
             if posts2:
-                return posts2, " | ".join(diags)
+                return posts2, " | ".join(x for x in diags if x)
         except Exception as e:
             diags.append("md %s" % str(e)[:50])
-    return [], " | ".join(diags)
+    return [], " | ".join(x for x in diags if x)
 
 
 def kol_round(st):
@@ -952,30 +969,15 @@ def vip_round(st):
     """熬鹰资本：每发一条新推就直接推手机，不看分数、不筛内容、不设冷却。"""
     posts, why, diag = [], "", ""
     # GitHub 在美国，x.com 直连必回 403 —— 走 syndication，拿不到再退代理。
+    # prefer_syn：syndication（严格时间序）打头，gql 只用来补条数和点赞数。
+    # 不这么排的话，gql 的「热度时间线」会把水位顶在一个旧 ID 上，
+    # 待推恒为 0，日志还看着一切正常。
     try:
-        posts, diag = twitter_posts(VIP_HANDLE, timeout=45)
+        posts, diag = twitter_posts(VIP_HANDLE, timeout=45, prefer_syn=True)
         if not posts:
             print("  [特别关注] 通道体检：%s" % diag[:520])
     except Exception as e:
         why = "通道异常 " + str(e)[:70]
-
-    # gql 会一口气返回一百多条，但时间线里**没有最新的那几条**。
-    # 实测（2026-12-09）：gql 最大 ID 停在 8 月的置顶帖（2091…），
-    # 真正的最新推（2130…）只有阅读代理这条路看得见。
-    # 后果极隐蔽：水位永远等于 gql 的最大 ID，日志显示「待推 0 条」一切正常，
-    # 实际一条都推不出来 —— 熬鹰通道「一直在跑但从不推送」就是这么来的。
-    # 所以每轮再用一个阅读代理入口补一次「最新」，只补 ID 更新的，不覆盖原有。
-    try:
-        latest, dj = jina_posts_multi(VIP_HANDLE, timeout=22,
-                                      targets=JINA_TARGETS[:1])
-        if latest:
-            have = set(str(p["id"]) for p in posts)
-            add = [p for p in latest if str(p["id"]) not in have]
-            if add:
-                posts = list(posts) + add
-                diag = "%s | 补最新 %d 条" % (diag, len(add))
-    except Exception as e:
-        diag = "%s | 补最新失败 %s" % (diag, str(e)[:40])
     if not posts and CFG["proxy"].lower() not in ("", "off"):
         # 只有本机联调（配了代理）才值得再试直连；云端不浪费这一趟
         try:
@@ -1130,7 +1132,7 @@ def demo_round(st):
         print("  [手动] 标记 %s 已经推过了，跳过" % tag)
         return 0
 
-    posts, diag = jina_posts_multi(VIP_HANDLE, timeout=25)
+    posts, diag = twitter_posts(VIP_HANDLE, timeout=45, prefer_syn=True)
     print("  [手动] 标记 %s，抓 %d 条（%s）" % (tag, len(posts), diag[-200:]))
     if not posts:
         return 0
@@ -1459,28 +1461,13 @@ def squawk_round(st):
         if pushed >= SQUAWK_MAX_PUSH:
             break
         try:
-            posts, diag = twitter_posts(handle, timeout=40)
+            posts, diag = twitter_posts(handle, timeout=40, prefer_syn=True)
         except Exception as e:
             print("  [抢发] @%s 异常：%s" % (handle, str(e)[:70]))
             continue
         if not posts:
             print("  [抢发] @%s 没抓到（%s）" % (handle, diag[-110:]))
             continue
-
-        # 和熬鹰同一个病：gql 返回的时间线里没有「最新的那几条」，
-        # 于是水位永远停在旧位置、待推恒为 0，日志还一声不响。
-        # 每轮再用一个阅读代理入口补一次最新，按 ID 去重合并。
-        try:
-            latest, _dj = jina_posts_multi(handle, timeout=22,
-                                           targets=JINA_TARGETS[:1])
-            if latest:
-                have = set(str(p["id"]) for p in posts)
-                add = [p for p in latest if str(p["id"]) not in have]
-                if add:
-                    posts = list(posts) + add
-                    diag = "%s | 补最新 %d 条" % (diag, len(add))
-        except Exception:
-            pass
 
         ids = []
         for p in posts:

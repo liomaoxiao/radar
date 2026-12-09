@@ -283,7 +283,7 @@ POSTS_NEW = [
 ]
 
 
-def fake_multi(handle, timeout=45, md_fallback=True):
+def fake_multi(handle, timeout=45, md_fallback=True, **kw):
     return (POSTS_NEW if handle == "DeItaone" else []), "mock"
 
 
@@ -291,7 +291,7 @@ real_multi = G.twitter_posts
 R.bark_push = fake_push
 G.CFG["bark_key"] = "test"
 try:
-    G.twitter_posts = lambda h, timeout=45, md_fallback=True: (POSTS, "mock")
+    G.twitter_posts = lambda h, timeout=45, md_fallback=True, **kw: (POSTS, "mock")
     st = {"sq_seen": [], "sq_max": {}}
     sent.clear()
     n = G.squawk_round(st)
