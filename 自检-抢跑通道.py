@@ -11,6 +11,7 @@
 """
 import sys
 import json
+import time
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, ".")
@@ -285,13 +286,21 @@ finally:
 # ============================================================
 sec("五、抢发通道：基线/去重/失败不丢")
 # ============================================================
+# 时间戳取「刚刚」：抢发通道现在有年龄上限（超过 45 分钟的快讯直接丢），
+# 测试数据要是钉死在某个常量上，几年后跑起来就全被判过期了。
+NOWMS = int(time.time() * 1000)
 POSTS = [
-    {"id": "2130000000000000010", "text": "Good morning everyone", "ts": 1765300000000},
-    {"id": "2130000000000000020", "text": "Nvidia CEO resigns, shares plunge 9%", "ts": 1765300100000},
+    {"id": "2130000000000000010", "text": "Good morning everyone", "ts": NOWMS - 180000},
+    {"id": "2130000000000000020", "text": "Nvidia CEO resigns, shares plunge 9%", "ts": NOWMS - 120000},
 ]
 POSTS_NEW = [
-    {"id": "2130000000000000020", "text": "Nvidia CEO resigns, shares plunge 9%", "ts": 1765300100000},
-    {"id": "2130000000000000030", "text": "JUST IN: Binance halts withdrawals after exploit", "ts": 1765300200000},
+    {"id": "2130000000000000020", "text": "Nvidia CEO resigns, shares plunge 9%", "ts": NOWMS - 120000},
+    {"id": "2130000000000000030", "text": "JUST IN: Binance halts withdrawals after exploit", "ts": NOWMS - 60000},
+]
+# 三小时前的硬事件：内容够格，但抢发推它没有意义（价差早没了）
+STALE = [
+    {"id": "2130000000000000020", "text": "Nvidia CEO resigns, shares plunge 9%", "ts": NOWMS - 120000},
+    {"id": "2130000000000000040", "text": "JUST IN: Tether depegs as reserves questioned", "ts": NOWMS - 3 * 3600 * 1000},
 ]
 
 
@@ -324,6 +333,18 @@ try:
     ck("闲聊没推", all("Good morning" not in s["body"] for s in sent))
     ck("硬事件用 critical", bool(sent) and sent[0]["level"] == "critical",
        sent and sent[0]["level"])
+
+    # 三小时前的硬事件：内容够格，但抢发推它没意义 —— 价差早被别人吃完了
+    st["sq_max"]["DeItaone"] = "2130000000000000020"
+    st.pop("sq_baseline", None)
+    G.twitter_posts = lambda h, timeout=45, md_fallback=True, **kw: (
+        STALE if h == "DeItaone" else [], "mock")
+    sent.clear()
+    n = G.squawk_round(st)
+    ck("过期快讯不推", n == 0, "推了 %d" % n)
+    ck("过期快讯照样推进水位", st["sq_max"].get("DeItaone") == "2130000000000000040",
+       st["sq_max"].get("DeItaone"))
+    G.twitter_posts = fake_multi
 
     sent.clear()
     n = G.squawk_round(st)

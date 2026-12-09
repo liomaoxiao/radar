@@ -102,6 +102,11 @@ VIP_HANDLE = "thankUcrypto"
 VIP_NAME = "熬鹰资本"
 VIP_MAX_PUSH = 5          # 单轮上限，防缓存异常把手机刷爆（正常一轮 0~1 条）
 VIP_GAP_SILENT = 2 * 3600  # 断这么久才恢复的，只报「回来了」，不补发旧推
+# 水位修好/首次接上正确数据源之后，第一轮面对的是「一坨陈年积压」。
+# 一条条按 ID 补发是最差的选择：手机连炸十几条几天前的旧推，还占推送配额。
+# 判据看时间不看条数 —— 低频号 3 条也是积压，高频号 20 条可能才一小时。
+VIP_BACKLOG_MAX = 2       # 认定是积压时，一轮只补最新这几条
+VIP_BACKLOG_AGE = 3 * 3600
 VIP_FAIL_ROUNDS = 12      # 连续 12 轮（约 50 分钟）抓不到推文 → 推一条断线提醒
 VIP_FAIL_COOLDOWN = 6 * 3600   # 同一个故障 6 小时内只提醒一次，不刷屏
 
@@ -1084,6 +1089,22 @@ def vip_round(st):
 
     pushed = 0
     skip = set(st.get("demo_ids") or [])   # 「手动推几条」已经推过的，别再推一遍
+
+    # 积压保护：待推一大坨、而且最老那条已经是几小时前的
+    # → 这不是「刚断了一会」，是水位本身坏了（或者刚接上正确的数据源）。
+    # 只补最新两条，其余算过期直接跳过，不刷屏。
+    pending = [(iid, p) for iid, p in ids if iid > base and str(iid) not in skip]
+    if len(pending) > VIP_BACKLOG_MAX:
+        oldest = pending[0][1].get("ts") or 0
+        if oldest and (now_ts - oldest / 1000) > VIP_BACKLOG_AGE:
+            dropped = len(pending) - VIP_BACKLOG_MAX
+            base = pending[-VIP_BACKLOG_MAX - 1][0]
+            st["vip_max_id"] = str(base)
+            print("  [特别关注] 积压 %d 条，最老的已是 %.1f 小时前 —— "
+                  "只补最新 %d 条，其余 %d 条算过期（水位 %d）"
+                  % (len(pending), (now_ts - oldest / 1000) / 3600,
+                     VIP_BACKLOG_MAX, dropped, base))
+
     for iid, p in ids:
         if iid <= base:
             continue                       # 旧推 / 置顶帖，跳过
@@ -1467,6 +1488,9 @@ def tg_posts(channel, timeout=20):
 
 SQUAWK_MAX_PUSH = 2
 SQUAWK_GAP_SILENT = 3600  # 断 1 小时以上才恢复的，积压快讯直接跳过（过期就没价值）
+# 单条快讯的年龄上限。抢发的全部价值就是「比新闻早几分钟」，
+# 一条几小时前的头条推过来，价差早没了，只是噪音。
+SQUAWK_MAX_AGE = 45 * 60
 SQUAWK_ULTRA = re.compile(
     r"declares? war|invasion|nuclear (strike|attack|leak|plant)|airstrike|missile|"
     r"martial law|\bcoup\b|"
@@ -1587,6 +1611,13 @@ def squawk_round(st):
             if pushed >= SQUAWK_MAX_PUSH:
                 break
             if iid <= last:
+                continue
+            # 太老的快讯直接消费掉：抢发的意义是抢在新闻前面那几分钟，
+            # 一条两小时前的头条，推过来只是噪音。
+            _ts0 = p.get("ts") or 0
+            if _ts0 and (time.time() - _ts0 / 1000) > SQUAWK_MAX_AGE:
+                seen.add(str(iid))
+                base[handle] = str(max(int(base.get(handle) or 0), iid))
                 continue
             text = vip_clean(p.get("text", ""))
             if not text or str(iid) in seen:

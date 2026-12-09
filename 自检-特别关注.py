@@ -143,8 +143,10 @@ def state():
 
 
 def post(iid, text="测试新推正文", is_rt=False, ts=None):
+    # 默认给「刚刚」：默认值一旦是几天前，积压保护会把正常用例也拦掉，
+    # 测试就变成了在测那条保护本身。要测积压，显式传 ts。
     return {"id": str(iid), "text": text,
-            "ts": ts or 1796700000000, "likes": 0, "rts": 0,
+            "ts": ts or int(time.time() * 1000), "likes": 0, "rts": 0,
             "author": G.VIP_HANDLE, "is_rt": is_rt, "is_reply": False}
 
 
@@ -209,6 +211,22 @@ ck(st["vip_max_id"] == str(BASE + 70), "水位最终推到最大 ID")
 n3 = G.vip_round(st)
 ck(n3 == 0, "第三轮不再重复推")
 ck(len([x for x in PUSHES if "第 " in x["body"]]) == 8, "8 条一条不多一条不少")
+
+# ---- 8b. 水位存坏之后的陈年积压：只补最新 2 条，不许刷屏 ----
+# 真实场景：水位卡在 8 月置顶帖，接上正确数据源后一下子冒出 18 条，
+# 全是两三天前的。一条条补，手机会连炸十几条，而且补的还是最旧的。
+st2 = state()
+st2["vip_ready"] = True
+st2["vip_max_id"] = str(2130500000000000000)
+OLDTS = int((time.time() - 3 * 86400) * 1000)
+CUR[0] = [post(2130500000000000000 + i * 10, "陈年积压 %d" % (i + 1), ts=OLDTS)
+          for i in range(10)]
+before = len(PUSHES)
+n4 = G.vip_round(st2)
+ck(n4 == 2, "积压只补最新 2 条（不是 5 条）")
+ck(len(PUSHES) - before == 2, "手机只多 2 条通知")
+ck(st2["vip_max_id"] == str(2130500000000000090), "水位推到最新，下次不再补")
+CUR[0] = POSTS
 bodies = [x["body"] for x in PUSHES if "第 " in x["body"]]
 ck([b.split("第 ")[1][0] for b in bodies] == list("12345678"),
    "按时间顺序推（旧的先到）")
