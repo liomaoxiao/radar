@@ -1,93 +1,97 @@
 # -*- coding: utf-8 -*-
 """
-通道体检：在 GitHub Actions 的真实网络环境里，把 X 抓取和 SEC 的每条备选路
-都打一遍，输出「通/不通 + 字节数 + 开头片段」。
+通道体检 2：jina 抓 X 已经拿不到时间线了，SEC 直连被 GitHub IP 段封了（403）。
+这一轮专门找替代路：
 
-为什么要单独跑：这台机器（中国 IP + 代理不通）测不了 x.com 和 sec.gov，
-改代码只能盲改。用云端当试验台，一次拿到全部真相，不用猜。
+X 侧候选：FxTwitter / VxTwitter（第三方免费 API）、Nitter 各镜像、RSSHub 公共实例、
+          syndication 变体
+SEC 侧候选：jina 代理 SEC、GlobeNewswire / BusinessWire / PR Newswire（公司公告第一落点）
 """
 import os, sys, time, json, re
-
-UA_SEC = "MessageRadar/1.0 (liomaoxiao@users.noreply.github.com)"
-UA_X = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-
 import urllib.request, urllib.error
 
-def hit(name, url, ua=UA, headers=None, timeout=30, method="GET", data=None):
-    h = {"User-Agent": ua, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+UA_SEC = "MessageRadar/1.0 (liomaoxiao@users.noreply.github.com)"
+
+
+def hit(name, url, ua=UA, headers=None, timeout=30, show=200):
+    h = {"User-Agent": ua, "Accept": "*/*"}
     if headers:
         h.update(headers)
-    req = urllib.request.Request(url, headers=h, method=method, data=data)
+    req = urllib.request.Request(url, headers=h)
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = r.read()
+            raw = r.read()
             dt = time.time() - t0
-            snippet = re.sub(r"\s+", " ", body.decode("utf-8", "ignore"))[:220]
-            print("[OK  ] %-18s %3d %6dB %5.1fs  %s" % (name, r.status, len(body), dt, snippet))
-            return body
+            body = raw
+            if raw[:2] == b"\x1f\x8b":
+                import gzip
+                try:
+                    body = gzip.decompress(raw)
+                except Exception:
+                    pass
+            snip = re.sub(r"\s+", " ", body.decode("utf-8", "ignore"))[:show]
+            print("[OK  ] %-24s %3d %7dB %5.1fs  %s" % (name, r.status, len(raw), dt, snip))
+            return True
     except urllib.error.HTTPError as e:
         dt = time.time() - t0
         try:
-            snippet = re.sub(r"\s+", " ", e.read().decode("utf-8", "ignore"))[:220]
+            snip = re.sub(r"\s+", " ", e.read().decode("utf-8", "ignore"))[:120]
         except Exception:
-            snippet = ""
-        print("[HTTP] %-18s %3d %6s %5.1fs  %s" % (name, e.code, "-", dt, snippet))
+            snip = ""
+        print("[HTTP] %-24s %3d %7s %5.1fs  %s" % (name, e.code, "-", dt, snip))
     except Exception as e:
-        dt = time.time() - t0
-        print("[ERR ] %-18s --- %6s %5.1fs  %s" % (name, "-", dt, str(e)[:120]))
-    return None
+        print("[ERR ] %-24s --- %7s %5.1fs  %s" % (name, "-", time.time() - t0, str(e)[:110]))
+    return False
 
 
-def section(t):
-    print("\n" + "=" * 70)
+def sec(t):
+    print("\n" + "=" * 72)
     print(t)
-    print("=" * 70)
+    print("=" * 72)
 
 
 def main():
-    now = int(time.time())
-    print("环境：", sys.version.split()[0], "| UTC now", time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))
+    print("UTC", time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))
 
-    section("一、X 时间线：哪条路真能拿到推文")
-    for handle in ("DeItaone", "thankUcrypto", "TreeNewsFeed"):
-        print("\n-- %s --" % handle)
-        hit("syndication", "https://syndication.twitter.com/srv/timeline-profile/screen-name/" + handle,
-            headers={"Accept": "text/html,application/xhtml+xml"})
-        hit("jina-x", "https://r.jina.ai/https://x.com/" + handle)
-        hit("jina-twitter", "https://r.jina.ai/https://twitter.com/" + handle)
-        hit("jina-bust", "https://r.jina.ai/https://x.com/%s?t=%d" % (handle, now))
-        hit("xcancel", "https://xcancel.com/" + handle)
-        hit("nitter-poast", "https://nitter.poast.org/" + handle)
-        hit("rsshub", "https://rsshub.app/twitter/user/" + handle)
+    sec("一、X 时间线候选（第三方免费 API —— 最优先验证）")
+    for h in ("DeItaone", "thankUcrypto"):
+        print("\n-- %s --" % h)
+        hit("fxtwitter", "https://api.fxtwitter.com/" + h, headers={"Accept": "application/json"})
+        hit("vxtwitter", "https://api.vxtwitter.com/" + h, headers={"Accept": "application/json"})
+        hit("jina-on-fx", "https://r.jina.ai/https://api.fxtwitter.com/" + h)
+        hit("syndication-retry", "https://syndication.twitter.com/srv/timeline-profile/screen-name/%s?showReplies=false" % h)
+        hit("cdn-syndication", "https://cdn.syndication.twimg.com/timeline/profile?screen_name=" + h)
         time.sleep(1)
 
-    section("二、SEC：8-K 走哪条路")
-    ciks = {"NVDA": "0001045810", "TSLA": "0001318605", "COIN": "0001679788"}
-    for tk, cik in ciks.items():
-        hit("data.sec.gov " + tk, "https://data.sec.gov/submissions/CIK" + cik + ".json",
-            ua=UA_SEC, headers={"Accept-Encoding": "gzip, deflate"})
-        time.sleep(0.4)
-    hit("efts 全文搜索", "https://efts.sec.gov/LATEST/search-index?q=%22Item%205.02%22&forms=8-K",
-        ua=UA_SEC, headers={"Accept": "application/json"})
-    hit("browse-edgar atom", "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb=&owner=include&count=10&output=atom",
-        ua=UA_SEC)
-    hit("browse-edgar 首页", "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&count=5",
-        ua=UA_SEC)
-    hit("sec 公司列表", "https://www.sec.gov/files/company_tickers.json", ua=UA_SEC)
+    sec("二、X 镜像 / Nitter 存活探测")
+    for h in ("DeItaone",):
+        for nm, u in (
+            ("nitter.net", "https://nitter.net/%s/rss" % h),
+            ("nitter.tiekoetter", "https://nitter.tiekoetter.com/%s/rss" % h),
+            ("nitter.privacydev", "https://nitter.privacydev.net/%s/rss" % h),
+            ("lightbrd", "https://lightbrd.com/" + h),
+            ("twiiit", "https://twiiit.com/" + h),
+            ("rsshub-rssforever", "https://rsshub.rssforever.com/twitter/user/" + h),
+            ("rsshub-pseudoyu", "https://rsshub.pseudoyu.com/twitter/user/" + h),
+            ("nitter-poast", "https://nitter.poast.org/%s/rss" % h),
+        ):
+            hit(nm, u)
 
-    section("三、现成的新闻源：新增 4 个是否真通")
-    for n, u in (
-        ("GN-world", "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en"),
-        ("GN-biz", "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en"),
-        ("GN-tech", "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en"),
-        ("BBC-world", "https://feeds.bbci.co.uk/news/world/rss.xml"),
-    ):
-        hit(n, u)
+    sec("三、SEC 绕行")
+    hit("jina-sec-browse", "https://r.jina.ai/https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb=&owner=include&count=10&output=atom", timeout=60, show=300)
+    hit("jina-sec-data", "https://r.jina.ai/https://data.sec.gov/submissions/CIK0001045810.json", timeout=60, show=300)
+    time.sleep(2)
 
-    print("\n体检结束")
+    sec("四、公司公告第一落点（替代 SEC 的可行路）")
+    hit("GlobeNewswire", "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies")
+    hit("BusinessWire", "https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeEFw%3D")
+    hit("PRNewswire", "https://www.prnewswire.com/rss/news-releases-list.rss")
+    hit("SEC-API-free", "https://api.sec-api.io/filings/8-K?token=demo", headers={"Accept": "application/json"})
+
+    print("\n体检 2 结束")
 
 
 if __name__ == "__main__":
