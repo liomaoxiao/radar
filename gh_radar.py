@@ -1010,6 +1010,17 @@ def vip_round(st):
 
     base = int(st.get("vip_max_id") or 0)
     now_ts = int(time.time())
+
+    # 水位比「当前最新的一条」还大，只有一种可能：它坏了。
+    # 之前走 jina markdown 时从正文里抠出来的 id 偶尔是错的（抓到别的数字），
+    # 存进 state 就成了一个永远追不上的水位 —— 后果是新推一条都推不出来，
+    # 而且是静默的（日志只会显示「待推 0 条」）。发现就当场重置。
+    if base > top:
+        print("  [特别关注] 水位 %d 比最新推 %d 还大，判定存坏了，重置为最新"
+              % (base, top))
+        base = top
+        st["vip_max_id"] = str(top)
+
     print("  [特别关注] 共 %d 条（ID %d~%d），水位 %d，待推 %d 条"
           % (len(ids), ids[0][0], top, base,
              sum(1 for iid, _ in ids if iid > base)))
@@ -1099,7 +1110,7 @@ EDGAR_WATCH = [
 # 一家一个文件，含最近 1000 份 filing，form 类型和 8-K 的 items 编号都在里面。
 # 实测 NVDA 拿到 1000 条、TSLA 1001 条，159KB，一次就通。
 EDGAR_JSON = "https://r.jina.ai/https://data.sec.gov/submissions/CIK%s.json"
-EDGAR_BATCH = 3              # 每轮查几家；jina 免费额度紧，11 家全查会撞限流
+EDGAR_BATCH = 2              # 每轮查几家；jina 免费额度很紧，多查必撞 401
 EDGAR_MAX_PUSH = 3           # 单轮上限，防某天集体披露把手机刷爆
 
 # 8-K 的 Item 编号 = 这件事到底是什么。新闻稿只能猜，这个不会错。
@@ -1129,37 +1140,47 @@ ITEM_HOT = {"1.03", "2.06", "3.01", "4.02", "5.01", "5.02"}
 
 
 def _edgar_filings(cik, timeout=45):
-    """拿一家公司的 recent filings。失败返回 None（下一轮再来）。"""
-    try:
-        txt = _http_get(EDGAR_JSON % cik, timeout=timeout)
-    except Exception as e:
-        print("  [8-K] CIK%s 抓取失败：%s" % (cik, str(e)[:70]))
-        return None
-    i = txt.find('{"cik"')
-    if i < 0:
-        print("  [8-K] CIK%s 返回里没有 JSON 主体（%dB）" % (cik, len(txt)))
-        return None
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(txt[i:])
-    except Exception as e:
-        print("  [8-K] CIK%s JSON 解析失败：%s" % (cik, str(e)[:60]))
-        return None
-    rec = ((obj.get("filings") or {}).get("recent")) or {}
-    forms = rec.get("form") or []
-    dates = rec.get("filingDate") or []
-    accs = rec.get("accessionNumber") or []
-    docs = rec.get("primaryDocument") or []
-    its = rec.get("items") or []
-    out = []
-    for k in range(len(forms)):
-        out.append({
-            "form": forms[k],
-            "date": dates[k] if k < len(dates) else "",
-            "acc": accs[k] if k < len(accs) else "",
-            "doc": docs[k] if k < len(docs) else "",
-            "items": its[k] if k < len(its) else "",
-        })
-    return out
+    """拿一家公司的 recent filings。失败返回 None（下一轮再来）。
+
+    jina 免费版会间歇性回 401（额度抖动，不是封号），隔几秒重试一次通常就好。
+    """
+    last_err = ""
+    for attempt in range(2):
+        try:
+            txt = _http_get(EDGAR_JSON % cik, timeout=timeout, retries=0)
+        except Exception as e:
+            last_err = str(e)[:80]
+            if "401" in last_err and attempt == 0:
+                time.sleep(3)
+                continue
+            break
+        i = txt.find('{"cik"')
+        if i < 0:
+            last_err = "返回里没有 JSON 主体（%dB）" % len(txt)
+            break
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(txt[i:])
+        except Exception as e:
+            last_err = "JSON 解析失败 %s" % str(e)[:50]
+            break
+        rec = ((obj.get("filings") or {}).get("recent")) or {}
+        forms = rec.get("form") or []
+        dates = rec.get("filingDate") or []
+        accs = rec.get("accessionNumber") or []
+        docs = rec.get("primaryDocument") or []
+        its = rec.get("items") or []
+        out = []
+        for k in range(len(forms)):
+            out.append({
+                "form": forms[k],
+                "date": dates[k] if k < len(dates) else "",
+                "acc": accs[k] if k < len(accs) else "",
+                "doc": docs[k] if k < len(docs) else "",
+                "items": its[k] if k < len(its) else "",
+            })
+        return out
+    print("  [8-K] CIK%s 抓取失败：%s" % (cik, last_err))
+    return None
 
 
 def _edgar_link(cik, acc, doc):
@@ -1348,6 +1369,13 @@ def squawk_round(st):
             continue
         ids.sort(key=lambda x: x[0])
         last = max(int(base.get(handle) or 0), 0)
+        newest = ids[-1][0]
+        # 同上：水位跑到最新一条前面去，只可能是存坏了，静默失效最难查
+        if last > newest:
+            print("  [抢发] @%s 水位 %d 比最新 %d 还大，重置"
+                  % (handle, last, newest))
+            last = newest
+            base[handle] = str(newest)
         prev_ok = int(st.get("sq_last_ok") or 0)
         st["sq_last_ok"] = int(time.time())
 

@@ -276,6 +276,26 @@ CUR[0] = [post(2130000000000000001), post(2130000000000000002)]
 n = G.vip_round(st)
 ck(n == 2 and len(PUSHES) == 2, "断 5 分钟恢复：正常补发（实际 %d）" % n)
 
+# ---- 9.7 水位存坏了（比最新推还大）：必须自愈，不能永远静默 ----
+# 这个坑是真实踩到的：jina 时代从正文里抠出来的 id 偶尔是错的，
+# 存进 state 就成了一个永远追不上的水位 —— 之后每轮都是「待推 0 条」，
+# 日志看起来一切正常，实际一条都不会推。这是最难发现的一类失败。
+st = state()
+st["vip_ready"] = True
+st["vip_max_id"] = "9999999999999999999"
+st["vip_last_ok"] = int(time.time()) - 60
+PUSHES.clear()
+CUR[0] = [post(2130000000000000001), post(2130000000000000002)]
+n = G.vip_round(st)
+ck(st["vip_max_id"] == "2130000000000000002", "水位虚高被重置为最新一条")
+ck(n == 0, "重置那轮不补发（避免一次炸一堆，实际 %d 条）" % n)
+
+# 下一轮他真的发了新推 -> 必须能推出来
+CUR[0] = [post(2130000000000000002), post(2130000000000000003, "新的一条")]
+PUSHES.clear()
+n = G.vip_round(st)
+ck(n == 1 and len(PUSHES) == 1, "重置后新推能正常推出（实际 %d）" % n)
+
 # ---- 10. main 确实挂上了这一环 ----
 src = open(os.path.join(HERE, "gh_radar.py"), "r", encoding="utf-8").read()
 ck("(\"特别关注\", vip_round)" in src, "main 的循环里挂了特别关注")
