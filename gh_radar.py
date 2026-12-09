@@ -958,6 +958,24 @@ def vip_round(st):
             print("  [特别关注] 通道体检：%s" % diag[:520])
     except Exception as e:
         why = "通道异常 " + str(e)[:70]
+
+    # gql 会一口气返回一百多条，但时间线里**没有最新的那几条**。
+    # 实测（2026-12-09）：gql 最大 ID 停在 8 月的置顶帖（2091…），
+    # 真正的最新推（2130…）只有阅读代理这条路看得见。
+    # 后果极隐蔽：水位永远等于 gql 的最大 ID，日志显示「待推 0 条」一切正常，
+    # 实际一条都推不出来 —— 熬鹰通道「一直在跑但从不推送」就是这么来的。
+    # 所以每轮再用一个阅读代理入口补一次「最新」，只补 ID 更新的，不覆盖原有。
+    try:
+        latest, dj = jina_posts_multi(VIP_HANDLE, timeout=22,
+                                      targets=JINA_TARGETS[:1])
+        if latest:
+            have = set(str(p["id"]) for p in posts)
+            add = [p for p in latest if str(p["id"]) not in have]
+            if add:
+                posts = list(posts) + add
+                diag = "%s | 补最新 %d 条" % (diag, len(add))
+    except Exception as e:
+        diag = "%s | 补最新失败 %s" % (diag, str(e)[:40])
     if not posts and CFG["proxy"].lower() not in ("", "off"):
         # 只有本机联调（配了代理）才值得再试直连；云端不浪费这一趟
         try:
@@ -1043,9 +1061,13 @@ def vip_round(st):
         return 1 if okk else 0
 
     pushed = 0
+    skip = set(st.get("demo_ids") or [])   # 「手动推几条」已经推过的，别再推一遍
     for iid, p in ids:
         if iid <= base:
             continue                       # 旧推 / 置顶帖，跳过
+        if str(iid) in skip:
+            base = iid                     # 演示时推过了：不重复，但水位照样前进
+            continue
         if pushed >= VIP_MAX_PUSH:
             break                          # 剩下的留给下一轮，不丢
         text = vip_clean(p.get("text", ""))
@@ -1127,6 +1149,7 @@ def demo_round(st):
           % (rows[-1][0], len(picked), picked[0][0], picked[-1][0]))
 
     pushed = 0
+    done_ids = []
     for iid, p in picked:
         text = vip_clean(p.get("text", ""))
         if not text:
@@ -1144,9 +1167,14 @@ def demo_round(st):
               % (iid, "成功" if okk else "失败 " + str(msg)[:50]))
         if okk:
             pushed += 1
+            done_ids.append(str(iid))
         time.sleep(1.2)
 
     st["demo_tag"] = tag
+    # 记下来推过哪几条：正式轮次补推时按这个跳过，不会推两遍
+    if done_ids:
+        old = list(st.get("demo_ids") or [])
+        st["demo_ids"] = (old + done_ids)[-50:]
     save_state(st)
     print("  [手动] 完成 %d / %d 条" % (pushed, len(picked)))
     return pushed
