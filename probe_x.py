@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-上线前真跑一遍：用线上真实网络验证两条新通道，**不推送任何消息**。
+上线前真跑：用线上真实网络验证，**不推送任何消息**。
 
-  1. syndication 抓真账号（熬鹰 / DeItaone / Tree / zachxbt）
-  2. twitter_posts 统一入口（含 markdown 兜底）
-  3. SEC 8-K 逐家查（前 4 家）
-  4. 美股时段行
-
-这一步过了才算改对。只看断言没有用 —— 断言用的是假数据。
+  1. 直连 x.com 的 guest GraphQL（这是新的主通道）
+  2. 三级降级 twitter_posts 的实际结果
+  3. jina 到底从第几次开始限流（刚才 171B 的元凶）
+  4. SEC 8-K 逐家查
 """
 import sys
 import time
@@ -17,49 +15,59 @@ import gh_radar as G
 
 
 def main():
-    print("=========== 1. syndication 抓真账号 ===========")
-    total = 0
-    for h in ("thankUcrypto", "DeItaone", "TreeNewsFeed", "zachxbt"):
+    print("=========== 1. 直连 x.com 的 guest GraphQL ===========")
+    try:
+        tok = G.x_guest()
+        print("  guest_token 拿到：%s…" % tok[:10])
+    except Exception as e:
+        print("  guest_token 失败：%s" % str(e)[:120])
+        return
+
+    for h in ("thankUcrypto", "DeItaone", "TreeNewsFeed"):
         t0 = time.time()
         try:
-            posts, diag = G.syndication_posts(h, timeout=45)
+            posts, diag = G.x_timeline(h, count=30)
         except Exception as e:
-            print("  %-14s 异常 %s" % (h, str(e)[:80]))
+            print("  %-14s 异常 %s" % (h, str(e)[:110]))
+            time.sleep(1)
             continue
-        total += len(posts)
         print("  %-14s %4.1fs  %3d 条  %s" % (h, time.time() - t0, len(posts), diag))
-        for p in posts[:2]:
-            print("      [id…%s] likes=%-6d %s" % (
-                str(p["id"])[-6:], p["likes"],
-                p["text"][:72].replace("\n", " ")))
+        for p in posts[:3]:
+            print("      likes=%-6d %s" % (p["likes"], p["text"][:70].replace("\n", " ")))
         time.sleep(1)
 
-    print("\n=========== 2. twitter_posts 统一入口 ===========")
-    t0 = time.time()
-    p, d = G.twitter_posts("thankUcrypto", timeout=45)
-    print("  %4.1fs  %d 条 | %s" % (time.time() - t0, len(p), d[:220]))
+    print("\n=========== 2. 三级降级 twitter_posts ===========")
+    for h in ("thankUcrypto", "DeItaone"):
+        t0 = time.time()
+        p, d = G.twitter_posts(h, timeout=45)
+        print("  %-14s %4.1fs  %d 条 | %s" % (h, time.time() - t0, len(p), d[:260]))
 
-    print("\n=========== 3. SEC 8-K 逐家查 ===========")
-    for tk, nm, cik in G.EDGAR_WATCH[:4]:
+    print("\n=========== 3. jina 限流探底（连打 4 次 syndication） ===========")
+    for i in range(4):
+        t0 = time.time()
+        posts, diag = G.syndication_posts("thankUcrypto", timeout=30)
+        print("  第 %d 次 %4.1fs %3d 条  %s" % (i + 1, time.time() - t0, len(posts), diag))
+        time.sleep(2)
+
+    print("\n=========== 4. SEC 8-K（前 3 家） ===========")
+    for tk, nm, cik in G.EDGAR_WATCH[:3]:
         t0 = time.time()
         rows = G._edgar_filings(cik, timeout=45)
         if rows is None:
             print("  %-6s 抓取失败" % tk)
+            time.sleep(1)
             continue
         e8 = [r for r in rows if r["form"].upper().startswith("8-K")]
-        print("  %-6s %4.1fs  共 %4d 份 filing，其中 8-K %d 份" % (
+        print("  %-6s %4.1fs  %4d 份 filing / %d 份 8-K" % (
             tk, time.time() - t0, len(rows), len(e8)))
         for r in e8[:2]:
             codes = [c.strip() for c in (r["items"] or "").split(",") if c.strip()]
             desc = "、".join("%s %s" % (c, G.ITEM_DESC.get(c, "")) for c in codes)
-            print("         %s  %-40s %s" % (r["date"], (desc or "(无 items)")[:40],
-                                             G._edgar_link(cik, r["acc"], r["doc"])[:78]))
-        time.sleep(0.6)
+            print("         %s  %s" % (r["date"], (desc or "(无 items)")[:50]))
+        time.sleep(1)
 
-    print("\n=========== 4. 美股时段行 ===========")
+    print("\n=========== 5. 美股时段行 ===========")
     print("  " + G.R.market_footer())
-
-    print("\n结论：syndication 合计 %d 条" % total)
 
 
 main()

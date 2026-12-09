@@ -20,6 +20,7 @@ import gzip
 import importlib
 import traceback
 import urllib.request
+import urllib.parse
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -538,9 +539,148 @@ SYND_TPL = ("https://r.jina.ai/https://syndication.twitter.com"
 _RE_NEXT_DATA = re.compile(
     r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 
+# ---- 直连 x.com 的 GraphQL（guest token，不需要任何账号）----
+# 为什么不全靠 jina：jina 免费额度很紧（实测一轮打 9 次就开始回 171 字节的
+# 拒绝响应），而雷达 4~5 分钟一轮、一轮要抓四五个账号，几小时就把额度烧穿。
+# x.com 自己的 guest 接口不经过 jina，没有那层限流，体检实测 UserTweets
+# 一次返回 282KB，够用。queryId 是硬编码的，X 改版会失效 ——
+# 所以下面 twitter_posts 里 jina 那条路必须保留，作为 queryId 失效时的兜底。
+X_BEARER = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
+            "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
+X_QID_USER = "sLVLhk0bGj3MVFEKTdax1w"      # UserByScreenName
+X_QID_TWEETS = "E3opETHurmVJflFsUBVuUQ"    # UserTweets
+X_FEATURES = json.dumps({
+    "rpc_timeline_view_enabled": True,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "articles_preview_enabled": True,
+    "longform_notetweets_consumption_enabled": True,
+    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+    "view_counts_everywhere_api_enabled": True,
+    "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+}, separators=(",", ":"))
+_X_GUEST = {"tok": "", "exp": 0}
+_X_UID = {}
 
-def _http_get(url, headers=None, timeout=45, retries=2, backoff=2):
-    """带自定义头的 GET，自动解 gzip。失败抛异常，不静默返回空。"""
+
+def _x_api_headers(guest):
+    return {"Authorization": "Bearer " + X_BEARER,
+            "x-guest-token": guest,
+            "Accept": "application/json",
+            "Referer": "https://x.com/",
+            "x-twitter-active-user": "yes",
+            "x-twitter-client-language": "en"}
+
+
+def x_guest(force=False):
+    now = time.time()
+    if not force and _X_GUEST["tok"] and _X_GUEST["exp"] > now:
+        return _X_GUEST["tok"]
+    txt = _http_get("https://api.twitter.com/1.1/guest/activate.json",
+                    {"Authorization": "Bearer " + X_BEARER,
+                     "Content-Type": "application/json"},
+                    method="POST", data=b"", timeout=25, retries=1)
+    tok = (json.loads(txt) or {}).get("guest_token") or ""
+    if not tok:
+        raise Exception("没拿到 guest_token")
+    _X_GUEST["tok"], _X_GUEST["exp"] = tok, now + 1500
+    return tok
+
+
+def x_uid(handle):
+    """handle -> 数字 ID。进程内缓存，一轮里同一个账号只查一次。"""
+    key = handle.lower()
+    if key in _X_UID:
+        return _X_UID[key]
+    import urllib.parse as up
+    vars_ = json.dumps({"screen_name": handle}, separators=(",", ":"))
+    url = ("https://x.com/i/api/graphql/%s/UserByScreenName?variables=%s&features=%s"
+           % (X_QID_USER, up.quote(vars_), up.quote("{}")))
+    d = json.loads(_http_get(url, _x_api_headers(x_guest()), timeout=25, retries=1))
+    res = ((d.get("data") or {}).get("user") or {}).get("result") or {}
+    uid = res.get("rest_id") or ""
+    if uid:
+        _X_UID[key] = uid
+    return uid
+
+
+def parse_usertweets(data, handle=""):
+    """从 UserTweets 的 GraphQL 回包里挖推文。
+
+    回包结构是 instructions[] -> entries[] -> content，
+    有帖子、有对话线程（module）、有光标（cursor），层级每版都变。
+    所以还是老办法：递归找「同时带 rest_id 和 legacy.full_text」的对象，
+    这是推文本体，远比记路径稳。
+    """
+    found = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            leg = o.get("legacy")
+            rid = o.get("rest_id")
+            if isinstance(leg, dict) and rid and leg.get("full_text"):
+                if str(rid) not in found:
+                    found[str(rid)] = leg
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(data)
+
+    out = []
+    for rid, leg in found.items():
+        txt = (leg.get("full_text") or "").strip()
+        if len(txt) < 2:
+            continue
+        ts = 0
+        try:
+            ts = int(datetime.strptime(
+                leg.get("created_at", ""), "%a %b %d %H:%M:%S %z %Y"
+            ).timestamp() * 1000)
+        except Exception:
+            pass
+        out.append({
+            "id": rid,
+            "text": txt[:1200],
+            "ts": ts,
+            "likes": int(leg.get("favorite_count") or 0),
+            "rts": int(leg.get("retweet_count") or 0),
+            "replies": int(leg.get("reply_count") or 0),
+            "quotes": int(leg.get("quote_count") or 0),
+            "author": handle,
+            "author_name": "",
+            "followers": 0,
+            "is_rt": bool(leg.get("retweeted_status_result")
+                          or leg.get("retweeted_status_id_str"))
+                    or txt.startswith("RT @"),
+            "is_reply": bool(leg.get("in_reply_to_status_id_str")),
+        })
+    out.sort(key=lambda p: -p["ts"])
+    return out
+
+
+def x_timeline(handle, count=40):
+    """直连 x.com 拿一条时间线。返回 (posts, diag)，失败抛异常。"""
+    import urllib.parse as up
+    uid = x_uid(handle)
+    if not uid:
+        raise Exception("UserByScreenName 没拿到 ID")
+    vars_ = json.dumps({"userId": uid, "count": count,
+                        "includePromotedContent": False,
+                        "withQuickPromoteEligibilityTweetFields": False,
+                        "withVoice": False, "withV2Timeline": True},
+                       separators=(",", ":"))
+    url = ("https://x.com/i/api/graphql/%s/UserTweets?variables=%s&features=%s"
+           % (X_QID_TWEETS, up.quote(vars_), up.quote(X_FEATURES)))
+    txt = _http_get(url, _x_api_headers(x_guest()), timeout=30, retries=1)
+    posts = parse_usertweets(json.loads(txt), handle)
+    return posts, "gql %dKB/%d条" % (len(txt) // 1024, len(posts))
+
+
+def _http_get(url, headers=None, timeout=45, retries=2, backoff=2,
+              method="GET", data=None):
+    """带自定义头的请求，自动解 gzip。失败抛异常，不静默返回空。"""
     h = {"User-Agent": "Mozilla/5.0 (compatible; MessageRadar/1.0)",
          "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
     if headers:
@@ -549,7 +689,9 @@ def _http_get(url, headers=None, timeout=45, retries=2, backoff=2):
     for i in range(retries + 1):
         try:
             with urllib.request.urlopen(
-                    urllib.request.Request(url, headers=h), timeout=timeout) as r:
+                    urllib.request.Request(url, headers=h,
+                                           method=method, data=data),
+                    timeout=timeout) as r:
                 raw = r.read()
             if raw[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(raw)
@@ -639,24 +781,40 @@ def syndication_posts(handle, timeout=45):
     return [], "syndication %dB/0条" % len(html)
 
 
-def twitter_posts(handle, timeout=45, md_fallback=True):
-    """X 推文统一入口：syndication 优先，拿不到再退回旧的 markdown 路。
+def twitter_posts(handle, timeout=45, md_fallback=True, use_jina=True):
+    """X 推文统一入口，三级降级：
 
-    两条都留着是有意的：syndication 偶尔被 jina 限流，那时旧路
-    （虽然常常只拿到缓存快照）至少能吐几条，比整轮空手强。
+    ① 直连 x.com 的 guest GraphQL —— 不占 jina 额度，首选
+    ② jina + syndication —— queryId 被 X 改掉时顶上
+    ③ jina + markdown —— 最后兜底，拿不到点赞数但至少有条目
+
+    三级都留着不是啰嗦：这三条路挂的方式完全不一样
+    （X 改 queryId / jina 限流 / x.com 封 IP），
+    任何一条单挂的时候，另外两条还能让这一轮有东西可推。
     """
-    posts, why = syndication_posts(handle, timeout=timeout)
-    if posts:
-        return posts, why
-    diags = [why]
-    if md_fallback:
+    diags = []
+    try:
+        posts, d = x_timeline(handle, count=40)
+        if posts:
+            return posts, d
+        diags.append(d)
+    except Exception as e:
+        diags.append("gql %s" % str(e)[:60])
+
+    if use_jina:
+        posts, why = syndication_posts(handle, timeout=timeout)
+        if posts:
+            return posts, " | ".join(diags + [why])
+        diags.append(why)
+
+    if use_jina and md_fallback:
         try:
             posts2, d2 = jina_posts_multi(handle, timeout=min(timeout, 25))
-            diags.append(d2[-140:])
+            diags.append(d2[-120:])
             if posts2:
                 return posts2, " | ".join(diags)
         except Exception as e:
-            diags.append("md 兜底异常 %s" % str(e)[:50])
+            diags.append("md %s" % str(e)[:50])
     return [], " | ".join(diags)
 
 
@@ -927,7 +1085,7 @@ EDGAR_WATCH = [
 # 一家一个文件，含最近 1000 份 filing，form 类型和 8-K 的 items 编号都在里面。
 # 实测 NVDA 拿到 1000 条、TSLA 1001 条，159KB，一次就通。
 EDGAR_JSON = "https://r.jina.ai/https://data.sec.gov/submissions/CIK%s.json"
-EDGAR_BATCH = 4              # 每轮查几家；11 家全查会撞 jina 的速率限制
+EDGAR_BATCH = 3              # 每轮查几家；jina 免费额度紧，11 家全查会撞限流
 EDGAR_MAX_PUSH = 3           # 单轮上限，防某天集体披露把手机刷爆
 
 # 8-K 的 Item 编号 = 这件事到底是什么。新闻稿只能猜，这个不会错。
@@ -1019,8 +1177,10 @@ def edgar_round(st):
     pushed = 0
     ok_n = 0
     for tk, nm, cik in batch:
+        time.sleep(0.8)            # 别把 jina 免费版的每分钟配额撞穿
         rows = _edgar_filings(cik)
         if rows is None:
+            time.sleep(1.5)        # 失败多半是限流，隔一下再打下一家
             continue
         ok_n += 1
         eightk = [r for r in rows if r["form"].upper().startswith("8-K")]
