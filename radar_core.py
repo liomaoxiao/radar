@@ -91,6 +91,32 @@ SOURCES = [
         "url": "https://feeds.a.dj.com/rss/RSSMarketsMain.xml",
         "desc": "主流财经，宏观消息权重高",
     },
+    # ---------- 世界级事件源（补上「币圈外的大事件」这条腿）----------
+    # 为什么用聚合而不是原文：
+    #   Reuters / AP 的官方 RSS 早就关了，拿不到；Google News 的 topic 频道
+    #   等于把几千家媒体按版块聚好了，标题里带「 - 来源名」，来源可辨认。
+    # 权重给 6：聚合源的权威度取决于原始媒体，单条不足以独立过线，
+    #   但配合 IMPACT_RULES 的大事件地板分就能推出来。
+    {
+        "id": "gn_world", "name": "Google News·世界", "weight": 6, "lang": "en", "kind": "rss",
+        "url": "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en",
+        "desc": "全球头条。战争、政变、大选、灾害的第一落点",
+    },
+    {
+        "id": "gn_biz", "name": "Google News·商业", "weight": 6, "lang": "en", "kind": "rss",
+        "url": "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en",
+        "desc": "公司一把手变动、暴雷、巨头动作，多从这条先出来",
+    },
+    {
+        "id": "gn_tech", "name": "Google News·科技", "weight": 6, "lang": "en", "kind": "rss",
+        "url": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en",
+        "desc": "英伟达/OpenAI/台积电这条链，常常比财经版早几小时",
+    },
+    {
+        "id": "bbc", "name": "BBC 国际", "weight": 7, "lang": "en", "kind": "rss",
+        "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+        "desc": "原文权威，国际政治/灾害口径稳，适合给聚合源做交叉验证",
+    },
     {
         "id": "odaily", "name": "Odaily 星球日报", "weight": 6, "lang": "zh", "kind": "rss",
         "url": "https://rss.odaily.news/rss/newsflash",
@@ -207,6 +233,149 @@ URGENT_PAT = re.compile(
     re.I,
 )
 
+# ============================================================
+# 二·五、大事件分级与传导
+# ============================================================
+# 为什么要有这一节（这是上一版的设计错误，已纠正）：
+#   「地震、空难、大选一律不推」是错的 —— 它们恰恰是最能砸盘的那一类。
+#   2020/3 熔断、2022/2 俄乌开战、2023/3 硅谷银行、2024/8/5 日元套息崩盘，
+#   起因全都不在币圈内部。把题材砍掉，等于把最大的风险源砍掉。
+#
+#   正确规则不是「按题材过滤」，而是「按能不能传导到可交易标的分级」：
+#     严重度 0 = 全球级 —— 无视分数门槛，直接 critical 推送（带闹钟，穿透静音）
+#     严重度 1 = 行业级 —— 命中即抬到推送线以上，并附「影响谁」
+#     都不命中  = 走原来的关键词打分，一个字节都不改
+#   所以「某明星离婚」「某地 4.2 级地震」照样不推 —— 不是因为它是社会新闻，
+#   而是因为它落不到任何能交易的资产上。
+#
+# 每条 = (正则, 严重度, 影响标的, 传导说明, 附加闸门)
+# 附加闸门用于高频事件（地震/空难）二次校验，None 表示不校验。
+IMPACT_RULES = [
+    # ---------------- 严重度 0：全球级 ----------------
+    (r"\bdeclar\w*\s+war\b|开战|宣战|全面战争|invasion of|入侵|"
+     r"military strike|airstrike|空袭|导弹袭击|"
+     r"nuclear (strike|attack|warhead)",
+     0, "BTC · 黄金 · 原油 · 军工股",
+     "战争升级：风险资产先被抛，黄金/原油/军工先涨；再往后看制裁与能源断供会不会跟上",
+     None),
+
+    (r"nuclear (leak|meltdown|accident|disaster)|核泄漏|核电站事故|"
+     r"反应堆.{0,8}(爆炸|熔毁)|dirty bomb|脏弹",
+     0, "全球风险资产 · BTC · 黄金",
+     "核事故：先杀风险偏好，避险资金进黄金；对 BTC 历史上多是短空长多",
+     None),
+
+    (r"(president|prime minister|chancellor)\b.{0,30}"
+     r"(assassinat|ousted|overthrow|dead|dies|death|killed|coup)|"
+     r"总统.{0,10}(遇刺|身亡|去世|被罢免|被推翻)|首相.{0,10}(遇刺|身亡|被罢免)|"
+     r"\bcoup\b|政变",
+     0, "该国汇率 · 大宗商品 · 全球避险",
+     "政权突变：先看这个国家卖什么（油/气/矿/粮）；供应端一乱，通胀预期跟着动",
+     None),
+
+    (r"(wins?|won|victory|concedes?|declared (the )?winner).{0,30}"
+     r"(election|presidency|race)|"
+     r"election.{0,26}(result|outcome|winner|projected|called)|"
+     r"大选.{0,14}(结果|胜出|落定|结束)|当选总统|新任总统|"
+     r"(midterm|general election).{0,20}(result|outcome)",
+     0, "全市场 · 美元 · 加密监管预期",
+     "大选落定：政策预期重定价。三条主传导链——加密立法、关税、财政支出",
+     None),
+
+    (r"bank run|挤兑|systemic (risk|crisis)|系统性风险|"
+     r"(bank|banking).{0,24}(collapse|fails?|insolven|rescue|bailout)|"
+     r"银行.{0,10}(倒闭|破产|挤兑)|sovereign default|主权债务违约|"
+     r"debt default|债务违约",
+     0, "BTC · 黄金 · 银行股 · 美债",
+     "系统性金融事件：先看流动性紧不紧，再看央行救不救。救=放水，利好硬资产；不救=连锁清算",
+     None),
+
+    # ---------------- 严重度 1：行业级 ----------------
+    (r"\bCEO\b.{0,34}(resign|steps? down|stepping down|quit|arrest|detain|"
+     r"indict|charge|dies?|dead|death|hospitali|missing)|"
+     r"(resign|step down|quit|辞任|辞职|卸任).{0,26}\bCEO\b|"
+     r"\bCEO\b.{0,18}(辞职|辞任|卸任|被查|被捕|被带走|去世|住院|失联)|"
+     r"(创始人|董事长|CEO|总裁).{0,18}(辞职|辞任|卸任|被查|被捕|被带走|去世)",
+     1, "该公司股价 · 供应链 · 同赛道估值",
+     "一把手出事：先砸本公司（历史多在 -5% ~ -15%），再看接班人和供应链会不会跟着抖",
+     None),
+
+    (r"\bearthquake\b|地震|震级|magnitude\s*\d|海啸|tsunami",
+     1, "保险 · 基建 · 当地产能",
+     "地震：位置比震级更关键——日本/台湾→半导体与日元套息，德州/哈萨克→矿场算力，土耳其→全球供应链",
+     "quake"),
+
+    (r"plane crash|air crash|airliner (crash|down)|坠机|坠毁|空难|失事|"
+     r"客机.{0,12}(坠|失事|起火)|"
+     r"boeing.{0,30}(crash|ground|halt|defect|flaw)|"
+     r"波音.{0,24}(坠|停飞|缺陷)",
+     1, "波音 BA · 航空股 · 保险",
+     "空难：机型归属决定砸谁——波音出事直接砸 BA 和它背后的供应链",
+     "crash"),
+
+    (r"(factory|plant|fab|refinery|mine|smelter|工厂|晶圆厂|炼油厂|矿场)"
+     r".{0,26}(explosion|fire|blast|halt|shut|evacuat|爆炸|大火|火灾|爆炸|停产|停摆|停工)|"
+     r"(explosion|blast|爆炸|大火|火灾).{0,26}"
+     r"(factory|plant|fab|refinery|mine|工厂|晶圆厂|炼油厂|矿)",
+     1, "供应链 · 对应商品价格",
+     "产能事故：看它占全球供给多少。晶圆厂、炼油厂、矿场停一天，价格就有反应",
+     None),
+
+    (r"pandemic|outbreak|epidemic|疫情暴发|"
+     r"病毒.{0,12}(暴发|扩散|变异)|WHO.{0,22}emergency",
+     1, "医药 · 航空 · 消费",
+     "公共卫生：先杀出行与消费，再抬医药。要 2020 那种级别才会波及全市场",
+     None),
+
+    (r"(accounting fraud|财务造假|做空报告|short[- ]seller report|"
+     r"auditor (resigns?|quit)|审计师.{0,8}(辞职|辞任))",
+     1, "该公司股价 · 同板块估值",
+     "治理暴雷：先跌为敬，且很容易把整块板块的估值一起拖下来",
+     None),
+]
+
+# 地震闸门：全球每天几十次小震，没规模没伤亡就不算行业级。
+# 「日本近海 4.2 级地震」不推，「台湾 6.8 级地震 / 强震」推。
+_QUAKE_OK = re.compile(
+    r"magnitude\s*[5-9]|震级\s*[5-9]|M\s*[5-9](\.\d)?\b|"
+    r"major earthquake|strong earthquake|强震|巨大地震|大地震|"
+    r"海啸|tsunami|"
+    r"死亡|伤亡|失联|\bde(ad|aths)\b|killed|injured|missing|rescue",
+    re.I,
+)
+# 空难闸门：真坠机 vs 「模拟器/电影/股市崩盘」这类误伤
+_CRASH_OK = re.compile(
+    r"plane|aircraft|airliner|jet|flight|jetliner|坠机|坠毁|空难|客机|航班|失事|"
+    r"boeing|airbus|波音|空客|crash(ed|es)? (in|into|near|on)|"
+    r"killed|dead|death|遇难|死亡",
+    re.I,
+)
+_GATES = {"quake": _QUAKE_OK, "crash": _CRASH_OK}
+
+
+def impact_of(text):
+    """
+    判断一条消息是不是「大事件」，以及它会传导到哪些可交易标的。
+
+    返回 (severity, assets, note)
+      severity: 0 全球级 / 1 行业级 / None 不是大事件（走原打分）
+    命中多条取最严重的那条；同级取命中最靠前的那条（表是按重要性排的）。
+    """
+    best = None
+    for pat, sev, assets, note, gate in IMPACT_RULES:
+        if not re.search(pat, text, re.I):
+            continue
+        if gate:
+            g = _GATES.get(gate)
+            if g is not None and not g.search(text):
+                continue          # 高频事件没够格，当普通新闻处理
+        if best is None or sev < best[0]:
+            best = (sev, assets, note)
+            if sev == 0:
+                break             # 已经最严重，没必要再找
+    return best if best else (None, "", "")
+
+
 # 停用词（英文/中文），用于事件指纹
 STOP = set("""a an the and or but of to in on for with at by from as is are was were be been
 this that these those it its their his her our your my we you they he she i not no nor
@@ -298,15 +467,18 @@ def build_opener(cfg):
     return urllib.request.build_opener()
 
 
-def fetch(url, cfg, timeout=18, retries=1):
-    """抓取，返回 bytes 或 None"""
+def fetch(url, cfg, timeout=18, retries=1, ua=None):
+    """抓取，返回 bytes 或 None。
+    ua 可覆盖默认浏览器 UA —— SEC EDGAR 要求客户端在 UA 里自报身份，
+    用浏览器 UA 打 EDGAR 的接口容易被判成滥用。"""
     opener = build_opener(cfg)
     last = None
     for i in range(retries + 1):
         try:
             req = urllib.request.Request(url, headers={
-                "User-Agent": _UA,
-                "Accept": "application/rss+xml, application/xml, text/xml, */*",
+                "User-Agent": ua or _UA,
+                "Accept": "application/rss+xml, application/atom+xml, "
+                          "application/xml, text/xml, */*",
                 "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
             })
             with opener.open(req, timeout=timeout) as r:
@@ -644,6 +816,147 @@ def init_db():
 # 九、推送
 # ============================================================
 # ============================================================
+# 九·零、美股时段时钟（2026-12-06 起美股进入「23×5」）
+# ------------------------------------------------------------
+# 事实（查过，不是估的）：
+#   2026-12-06 美东周日晚 21:00 起，Nasdaq / NYSE Arca / Cboe EDGX / MEMX /
+#   24X 五家交易所启动「每周 5 天 × 每天 23 小时」，只剩美东 20:00-21:00
+#   一小时休市（系统维护 + 清算）。交易周 = 美东周日 21:00 → 周五 20:00。
+#   四段（美东）：夜盘 21:00-04:00 / 盘前 04:00-09:30 /
+#                 常规 09:30-16:00 / 盘后 16:00-20:00
+#
+# 为什么推送要带这一行：
+#   「美国半夜出事，美股要等十几小时才开盘」这句话现在已经不成立了 ——
+#   美股不再关门。真正的不对称换了个位置：不是「开没开市」，是「这段有几个人」。
+#   夜盘的参与者以做市商和算法为主，机构基本不在，买卖价差明显更宽。
+#   同一颗消息在薄流动性里容易把价格砸过头，等美东白天人回来再修复 —— 窗口在这。
+#   反过来也一样：夜盘里追进去，很可能追在一个没人接的价位上。
+# ============================================================
+def _nth_dow(year, month, weekday, n):
+    """该月第 n 个某星期几，返回「日」这个整数（weekday: 0=周一 … 6=周日）。
+    注意不能叫 _nth_weekday —— 下面日历那节有个同名函数返回的是 datetime，
+    同名会把这里覆盖掉，报 TypeError。"""
+    d = datetime(year, month, 1)
+    first = 1 + (weekday - d.weekday()) % 7
+    return first + 7 * (n - 1)
+
+
+def _us_offset_hours(dt_utc):
+    """美东相对 UTC 的偏移小时数：-4 = 夏令时(EDT)，-5 = 冬令时(EST)。
+    不依赖 tzdata（Windows/精简镜像上可能没有），按美国现行规则直接算：
+    DST = 3 月第二个周日 02:00 起，到 11 月第一个周日 02:00 止。"""
+    y = dt_utc.year
+    start = datetime(y, 3, _nth_dow(y, 3, 6, 2), 7, tzinfo=timezone.utc)   # 02:00 EST
+    end = datetime(y, 11, _nth_dow(y, 11, 6, 1), 6, tzinfo=timezone.utc)   # 02:00 EDT
+    return -4 if start <= dt_utc < end else -5
+
+
+US_PHASES = {
+    # key: (中文, 流动性)
+    "night":   ("夜盘", "薄"),
+    "pre":     ("盘前", "中"),
+    "regular": ("常规", "厚"),
+    "post":    ("盘后", "中"),
+    "halt":    ("维护休市", "无"),
+    "weekend": ("周末休市", "无"),
+}
+
+
+def _et(dt_utc):
+    return dt_utc.astimezone(timezone(timedelta(hours=_us_offset_hours(dt_utc))))
+
+
+def _et_naive_to_utc(naive_et, ref_utc):
+    """把一个「美东墙上时间」换算成 UTC 时刻。
+    跨 DST 那天直接用当前偏移会差一小时，所以按目标时刻的偏移再校正一次。"""
+    off = _us_offset_hours(ref_utc)
+    guess = (naive_et - timedelta(hours=off)).replace(tzinfo=timezone.utc)
+    off2 = _us_offset_hours(guess)
+    if off2 != off:
+        guess = (naive_et - timedelta(hours=off2)).replace(tzinfo=timezone.utc)
+    return guess
+
+
+def us_session(now=None):
+    """
+    返回 dict：key/phase/liquidity/next_in(距离开盘秒)/label(可直接进推送)
+    now 用 UTC aware datetime，方便测试时传固定时刻。
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    et = _et(now)
+    wd, h = et.weekday(), et.hour + et.minute / 60.0
+
+    # 周末：周五 20:00 之后 → 周日 21:00 之前，全停
+    if (wd == 4 and h >= 20) or wd == 5 or (wd == 6 and h < 21):
+        key = "weekend"
+    elif 20 <= h < 21:
+        key = "halt"
+    elif h >= 21 or h < 4:
+        key = "night"
+    elif h < 9.5:
+        key = "pre"
+    elif h < 16:
+        key = "regular"
+    else:
+        key = "post"
+
+    # 休息中：下一次开盘是美东 21:00（夜盘起点）
+    if key == "halt":
+        nxt = et.replace(hour=21, minute=0, second=0, microsecond=0)
+    elif key == "weekend":
+        days = (6 - wd) % 7               # 到本周日；周日当天就是 0
+        nxt = (et + timedelta(days=days)).replace(
+            hour=21, minute=0, second=0, microsecond=0)
+        if nxt <= et:                     # 已经过了周日晚 21:00
+            nxt = nxt + timedelta(days=7)
+    else:
+        # 正在交易：告诉你「人最齐」的常规时段还有多久
+        nxt = et.replace(hour=9, minute=30, second=0, microsecond=0)
+        if et >= nxt or wd >= 5:
+            nxt = nxt + timedelta(days=1)
+            while nxt.weekday() >= 5:
+                nxt = nxt + timedelta(days=1)
+    secs = max(0, int((_et_naive_to_utc(nxt.replace(tzinfo=None), now) - now)
+                      .total_seconds()))
+
+    phase, liq = US_PHASES[key]
+    if key == "regular":
+        label = "⏱ 美股常规时段（流动性厚，人最齐）"
+    elif key == "night":
+        label = "⏱ 美股夜盘（流动性薄，机构基本不在）· 距常规时段 %s" % _fmt_span(secs)
+    elif key == "pre":
+        label = "⏱ 美股盘前（流动性中）· 距常规时段 %s" % _fmt_span(secs)
+    elif key == "post":
+        label = "⏱ 美股盘后（流动性中）· 距常规时段 %s" % _fmt_span(secs)
+    else:
+        label = "⏱ 美股%s · 距开盘 %s" % (phase, _fmt_span(secs))
+    return {"key": key, "phase": phase, "liquidity": liq,
+            "next_in": secs, "label": label}
+
+
+def _fmt_span(secs):
+    secs = int(secs)
+    d, r = divmod(secs, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    if d:
+        return "%dd %dh" % (d, h)
+    if h:
+        return "%dh%02dm" % (h, m)
+    return "%dm" % m
+
+
+def market_footer(now=None):
+    """推送末尾那一行。没算出东西就返回空串，绝不让它把推送搞挂。"""
+    try:
+        return us_session(now)["label"]
+    except Exception:
+        return ""
+
+
+
 # 推送出站安检（2026-12-08 加固）
 # ------------------------------------------------------------
 # 威胁模型说清楚：Bark 的设计是「谁拿到 key 谁就能推」，它不验证发送方身份。
@@ -708,17 +1021,31 @@ def sanitize_push_body(text):
     return _RE_PUSH_URL.sub(_sub, text or "")
 
 
-def bark_push(cfg, title, body, level="active", sound="bell", group="消息雷达", url=None):
+def push_body(cfg, body, footer=True):
+    """推文正文的最终形态：洗掉可疑链接 → 补美股时段 → 盖校验码。
+    单独抽出来是为了能测 —— 校验码必须在最后一行，顺序不能乱。"""
+    body = sanitize_push_body(body)
+    if footer:
+        ft = market_footer()
+        if ft:
+            body = "%s\n%s" % (body, ft)
+    sig = (cfg.get("bark_sig") or "").strip()
+    if sig:
+        body = "%s\n\n🛡 校验码：%s" % (body, sig)
+    return body
+
+
+def bark_push(cfg, title, body, level="active", sound="bell", group="消息雷达",
+              url=None, footer=True):
+    """footer=True 时自动补一行美股时段 —— 每条消息都自带「现在这段有没有人」。
+    断链告警、心跳这类运维消息传 footer=False，不掺噪音。"""
     key = (cfg.get("bark_key") or "").strip()
     if not key:
         return False, "未配置 Bark Key"
     server = (cfg.get("bark_server") or "https://api.day.app").rstrip("/")
 
-    # 出站安检：先洗正文，再验跳转链接，最后盖校验暗号
-    body = sanitize_push_body(body)
-    sig = (cfg.get("bark_sig") or "").strip()
-    if sig:
-        body = "%s\n\n🛡 校验码：%s" % (body, sig)
+    # 出站安检：先洗正文，再补时段，最后盖校验暗号（暗号必须留在最后一行）
+    body = push_body(cfg, body, footer)
     url = safe_push_url(url)
 
     payload = {

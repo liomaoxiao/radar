@@ -26,7 +26,10 @@ permissions:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 10 → 15 分钟：2026-12-09 加了「抢发通道 + SEC 8-K」两环，
+    # 实测单轮工作从 4.3 分钟涨到约 5.5 分钟，加上尾部 sleep 240，
+    # 10 分钟的余量只剩几十秒 —— 一旦队列抖一下就整轮被杀，链会断。
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +144,7 @@ jobs:
             # 免得告警本身成了没有暗号的「假消息样本」。
             # 密钥从环境变量读，日志里只会出现变量名，不会有明文。
             if [ -n "$BARK_KEY" ]; then
-              python -c 'import os,sys; sys.path.insert(0,"."); import radar_core as R; cfg={"bark_key":os.environ.get("BARK_KEY",""),"bark_sig":os.environ.get("BARK_SIG","")}; ok,why=R.bark_push(cfg,"⚠️ 雷达链断了","接力提交连续 3 次失败，自动轮次已停。到 GitHub → Actions → 消息雷达 → Run workflow 点一下就能恢复。","timeSensitive","bell","消息雷达"); print("断链告警:","成功" if ok else "失败 "+why[:60])' || echo "断链告警也没发出去"
+              python -c 'import os,sys; sys.path.insert(0,"."); import radar_core as R; cfg={"bark_key":os.environ.get("BARK_KEY",""),"bark_sig":os.environ.get("BARK_SIG","")}; ok,why=R.bark_push(cfg,"⚠️ 雷达链断了","接力提交连续 3 次失败，自动轮次已停。到 GitHub → Actions → 消息雷达 → Run workflow 点一下就能恢复。","timeSensitive","bell","消息雷达",None,False); print("断链告警:","成功" if ok else "失败 "+why[:60])' || echo "断链告警也没发出去"
             fi
           fi
 

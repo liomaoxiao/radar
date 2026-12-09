@@ -11,3 +11,13 @@ __pycache__/
 
 # 本地上传工具，云端用不到
 上传到GitHub.bat
+
+# 部署用的临时脚本（含密钥，别上传）
+_setup_cloud.py
+_deploy_api.py
+_device.json
+_deployed.json
+
+# 部署密钥私钥，绝不上传
+_relay_key
+_relay_key.pub

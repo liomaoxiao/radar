@@ -65,6 +65,11 @@ CFG = {
     "push_enabled": True,
     "push_min_score": env_int("PUSH_MIN", 55),
     "push_critical_score": env_int("PUSH_CRIT", 75),
+    # 大事件地板分（见 radar_core.IMPACT_RULES）：
+    #   全球级无视门槛直接推，行业级抬到刚过线，保证「CEO 出事 / 大地震 / 空难」
+    #   这种即使一个币圈关键词都没命中，也进得来。
+    "push_impact_global": env_int("PUSH_IMPACT_G", 82),
+    "push_impact_sector": env_int("PUSH_IMPACT_S", 58),
     "kol_push_min": env_int("KOL_MIN", 60),
     # 多久没推过就发一条「还活着」的静音通知；设 0 关闭
     "heartbeat_hours": env_int("HEARTBEAT_HOURS", 12),
@@ -159,6 +164,11 @@ def load_state():
     s.setdefault("vip_fail", 0)        # 连续抓不到推文的轮数
     s.setdefault("vip_alert_at", 0)    # 上次断线提醒时间
     s.setdefault("vip_last_ok", 0)     # 上次成功抓到推文的时间
+    s.setdefault("edgar_seen", [])     # 已推过的 8-K（按 accession 链接去重）
+    s.setdefault("edgar_ready", False) # 8-K 是否已建基线
+    s.setdefault("sq_seen", [])        # 已处理过的抢发推文 ID
+    s.setdefault("sq_max", {})         # 每个抢发账号的水位（handle -> 最新 ID）
+    s.setdefault("sq_ready", False)
     return s
 
 
@@ -240,13 +250,28 @@ def build_events(fetched, seen):
                     a["dir_raw"] += ov["adj"]
                 a["overrides"].append(ov)
 
+        # 大事件识别：任一标题命中都算，取最严重的那条
+        # 这一步的意义是「就算一个币圈关键词都没命中，只要是全球级/行业级大事，也推」
+        sev, assets, inote = R.impact_of(lead["title"])
+        for x in its[1:]:
+            s2, a2, n2 = R.impact_of(x["title"])
+            if s2 is not None and (sev is None or s2 < sev):
+                sev, assets, inote = s2, a2, n2
+
         score = R.final_score(max(x["src_weight"] for x in its),
                               a["score_raw"], nsrc)
+        # 地板分：全球级压过一切门槛，行业级抬到刚过线
+        if sev == 0:
+            score = max(score, CFG["push_impact_global"])
+        elif sev == 1:
+            score = max(score, CFG["push_impact_sector"])
         dlabel, dclass = R.direction_label(a["dir_raw"], nsrc, score)
 
         theme = ""
         if a["hits"]:
             theme = sorted(a["hits"], key=lambda h: -h["w"])[0]["cat"]
+        elif sev is not None:
+            theme = "全球事件" if sev == 0 else "行业事件"
 
         out.append({
             "fp": fp,
@@ -259,7 +284,10 @@ def build_events(fetched, seen):
             "hits": a["hits"],
             "theme": theme,
             "link": lead["link"],
-            "urgent": a["urgent"],
+            "urgent": a["urgent"] or sev == 0,
+            "sev": sev,
+            "assets": assets,
+            "inote": inote,
             "pub": (lead["pub"].astimezone(BJT).strftime("%m-%d %H:%M")
                     if lead.get("pub") else ""),
         })
@@ -290,17 +318,31 @@ def news_round(st):
     for ev in evs:
         if pushed >= MAX_PUSH_PER_ROUND:
             break
-        if ev["score"] < CFG["push_min_score"]:
+        if ev["score"] < CFG["push_min_score"] and ev.get("sev") is None:
             continue
-        if ev["score"] >= CFG["push_critical_score"]:
-            level, sound = "critical", "alarm"
-        else:
-            level, sound = "timeSensitive", "bell"
 
         icon = {"偏空": "🔴", "偏多": "🟢"}.get(ev["dir"], "⚪")
-        head = "%s %d分 · %s · %d 家验证" % (icon, ev["score"], ev["dir"], ev["nsrc"])
+        if ev.get("sev") == 0:
+            # 全球级：地板分已把它抬到门槛之上，这里只负责压过别的推送
+            head = "🚨 全球级大事 · %d 家验证" % ev["nsrc"]
+            level, sound = "critical", "alarm"
+        elif ev.get("sev") == 1:
+            head = "⚠️ 行业级事件 · %d 家验证" % ev["nsrc"]
+            level, sound = "timeSensitive", "bell"
+        elif ev["score"] >= CFG["push_critical_score"]:
+            head = "%s %d分 · %s · %d 家验证" % (icon, ev["score"], ev["dir"], ev["nsrc"])
+            level, sound = "critical", "alarm"
+        else:
+            head = "%s %d分 · %s · %d 家验证" % (icon, ev["score"], ev["dir"], ev["nsrc"])
+            level, sound = "timeSensitive", "bell"
 
         lines = [ev["title"]]
+        # 大事件必须带「砸到谁」—— 只报事件不说影响面，等于没说
+        if ev.get("assets"):
+            lines.append("")
+            lines.append("🎯 影响：" + ev["assets"])
+            if ev.get("inote"):
+                lines.append(ev["inote"])
         if ev["nsrc"] > 1:
             lines.append("")
             lines.append("来源：" + "、".join(ev["srcs"][:5]))
@@ -434,7 +476,7 @@ def jina_posts(handle, timeout=30):
         jina_fetch(JINA_TARGETS[0].format(h=handle), timeout), handle)
 
 
-def jina_posts_multi(handle, timeout=20):
+def jina_posts_multi(handle, timeout=20, targets=None):
     """
     特别关注专用：把几个入口全试一遍，合并去重后返回。
 
@@ -442,12 +484,15 @@ def jina_posts_multi(handle, timeout=20):
     先返回的可能是半小时前的旧快照，而另一条入口已经刷出他的新推了。
     全试完再合并，谁先刷新都能被看见 —— 这是压低延迟最有效的一招。
 
+    targets 可以只给前两个入口 —— 抢发通道有两个账号要抓，
+    四个入口全跑一遍会把单轮拖到两分钟以上。
+
     返回 (posts, diag)。diag 会进云端日志 —— 通道全挂那天，
     看一眼日志就知道是「登录墙」还是「网络不通」，不用猜。
     """
     merged = {}
     diag = []
-    for tpl in JINA_TARGETS:
+    for tpl in (targets or JINA_TARGETS):
         target = tpl.format(h=handle)
         try:
             txt = jina_fetch(target, timeout)
@@ -687,7 +732,259 @@ def vip_round(st):
 
 
 # ============================================================
-# 三、日历：T-24h / T-2h / T-15m
+# 四、SEC 8-K 直读（「CEO 出事」最快的源）
+# ------------------------------------------------------------
+# 为什么不看新闻看 8-K：
+#   8-K 是联邦法定的「重大事项披露」，公司必须在 4 个工作日内交。
+#   CEO/CFO 离职是 Item 5.02，破产是 1.03，重大协议是 1.01 —— 全在里面。
+#   新闻稿本质上是记者读完 8-K 再写的，所以 8-K 永远比新闻早，
+#   而且是原文，不会出现「据知情人士」这种二手说法。
+#
+# 为什么只盯一个名单：
+#   全市场一天几百份 8-K，绝大多数是「修订章程」「年度股东大会结果」这类噪音。
+#   盯 11 家对我们有用的公司，一周也就几份，一条都不用筛，全推。
+#
+# 接口说明：getcurrent + output=atom 是 EDGAR 的「最新提交」实时流，
+#   标题格式固定为「8-K - NVIDIA CORP (0001045810) (Filer)」，
+#   括号里那串 10 位数字就是 CIK —— 拿它匹配，比匹配公司名可靠
+#   （公司会改名，CIK 不会）。
+# ============================================================
+EDGAR_WATCH = [
+    # (代码, 中文名, CIK)
+    ("NVDA", "英伟达", "0001045810"),
+    ("TSLA", "特斯拉", "0001318605"),
+    ("AAPL", "苹果", "0000320193"),
+    ("MSFT", "微软", "0000789019"),
+    ("GOOGL", "谷歌", "0001652044"),
+    ("META", "Meta", "0001326801"),
+    ("AMZN", "亚马逊", "0001018724"),
+    ("COIN", "Coinbase", "0001679788"),
+    ("MSTR", "Strategy(微策略)", "0001050446"),
+    ("HOOD", "Robinhood", "0001783879"),
+    ("TSM", "台积电", "0001046179"),
+]
+EDGAR_FEED = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent"
+              "&type=8-K&company=&dateb=&owner=include&count=100&output=atom")
+# SEC 明确要求客户端自报身份，用浏览器 UA 会被判成滥用直接 403
+EDGAR_UA = ("MessageRadar/1.0 (personal market news monitor; "
+            "https://github.com/liomaoxiao/radar)")
+_CIK_MAP = {cik: (tk, nm) for tk, nm, cik in EDGAR_WATCH}
+_RE_CIK = re.compile(r"\((\d{10})\)")
+_RE_8K_HEAD = re.compile(r"^\s*8-K\s*-\s*", re.I)
+EDGAR_MAX_PUSH = 3           # 单轮上限，防某天集体披露把手机刷爆
+
+
+def edgar_round(st):
+    raw = R.fetch(EDGAR_FEED, CFG, timeout=20, ua=EDGAR_UA)
+    if not raw:
+        # SEC 偶发 503/限流，不是故障，下一轮再来
+        print("  [8-K] 抓取失败，下一轮重试")
+        return 0
+    items = R.parse_rss(raw, {"name": "SEC EDGAR", "lang": "en", "kind": "rss"})
+    seen = set(st.setdefault("edgar_seen", []))
+
+    hits = []
+    for it in items:
+        title = it.get("title") or ""
+        m = _RE_CIK.search(title)
+        if not m or m.group(1) not in _CIK_MAP:
+            continue
+        key = it.get("link") or (title + "|" + str(it.get("pub")))
+        if key in seen:
+            continue
+        hits.append((key, _CIK_MAP[m.group(1)], title, it))
+
+    print("  [8-K] 最新提交 %d 份，命中关注名单 %d 份" % (len(items), len(hits)))
+
+    # 首轮只建基线：EDGAR 的「最新提交」里躺着几十份存量，不能一口气全推
+    if not st.get("edgar_ready"):
+        for key, _, _, _ in hits:
+            if key not in seen:
+                st["edgar_seen"].append(key)
+        st["edgar_ready"] = True
+        print("  [8-K] 首轮建基线，不补发存量")
+        return 0
+
+    pushed = 0
+    for key, (tk, nm), title, it in hits:
+        if pushed >= EDGAR_MAX_PUSH:
+            break
+        clean = _RE_8K_HEAD.sub("", title).strip()
+        when = (it["pub"].astimezone(BJT).strftime("%m-%d %H:%M")
+                if it.get("pub") else "")
+        body = "\n".join([
+            "📄 %s %s 递交 8-K（法定重大事项披露）" % (tk, nm),
+            clean,
+            "",
+            "为什么快：8-K 是公司必须交的原始文件 —— CEO 离职(5.02)、破产(1.03)、"
+            "重大协议(1.01) 都写在这里，新闻稿是记者读完它才写的。",
+            ("⏰ %s（北京）" % when) if when else "",
+            it.get("link") or "",
+        ]).strip()
+        okk, msg = R.bark_push(CFG, "📄 %s · 8-K 披露" % tk, body,
+                               "timeSensitive", "bell", "SEC 8-K",
+                               it.get("link") or None)
+        print("  [8-K] %s %s -> %s" % (tk, clean[:36],
+                                       "成功" if okk else "失败 " + str(msg)[:50]))
+        if not okk:
+            break                      # 失败不记 seen，下一轮重试
+        st["edgar_seen"].append(key)
+        seen.add(key)
+        pushed += 1
+
+    # 别让列表无限长
+    if len(st["edgar_seen"]) > 600:
+        st["edgar_seen"] = st["edgar_seen"][-400:]
+    return pushed
+
+
+# ============================================================
+# 五、抢发通道：@DeItaone / @TreeNewsFeed
+# ------------------------------------------------------------
+# 这两个号的价值只有一个字：快。
+#   @DeItaone（Walter Bloomberg）—— 财经圈公认最快的免费头条号。
+#     注意它是个人号，不是彭博官方；抢发彭博头条的准确度很高，但偶尔也会抢错标题。
+#   @TreeNewsFeed（Tree News）—— 币圈最快，经常比交易所公告还早。
+#
+# 但「快」的另一面是「一天几十上百条」。全推就是刷屏，所以设两道门：
+#   1) ULTRA：战争/核/政变/破产/违约/暂停提现/被黑/脱锚 —— 命中就推，这类不常见
+#   2) HARD：辞职/降级/起诉/并购/清算/暴跌 —— 还必须同时提到具体资产才推
+# 两条都不中 -> 一条都不推（每天大量宏观闲聊就死在这一步）
+# ============================================================
+SQUAWK = [
+    ("DeItaone", "Walter Bloomberg", "财经"),
+    ("TreeNewsFeed", "Tree News", "币圈"),
+]
+SQUAWK_MAX_PUSH = 2          # 单轮上限
+SQUAWK_ULTRA = re.compile(
+    r"declares? war|invasion|nuclear (strike|attack|leak|plant)|airstrike|missile|"
+    r"martial law|\bcoup\b|"
+    r"bankrupt|insolven|default|bailout|"
+    r"halt(s|ed|ing)? (trading|withdrawals?|deposits?)|"
+    r"withdrawals? (halt|suspend|freeze|paused)|"
+    r"emergency (rate |meeting|action)|inter-?meeting|"
+    r"hack(ed|ing)?|exploit(ed)?|drained|"
+    r"de-?peg|depeg|"
+    r"\bOFAC\b|sanction",
+    re.I)
+SQUAWK_HARD = re.compile(
+    r"resign|steps? down|stepping down|ousted|fired|"
+    r"downgrade|upgrade|"
+    r"cut(s)? (its )?forecast|guidance|"
+    r"approv|reject|denied|delay|"
+    r"investigat|probe|lawsuit|sue[sd]?|indict|charged|"
+    r"stake|acquire|acquisition|merger|takeover|buyout|"
+    r"\bbuys?\b|\bbought\b|purchas|"
+    r"liquidat|plunge|surge|soar|slump|crash|record (high|low)",
+    re.I)
+# 标的词：只认「能直接对应到可交易东西」的词 + 巨头名。
+# 加巨头名是因为「Apple 收购某 AI 公司」这种标题里不会出现 stock/shares，
+# 但它对 AAPL 是实打实的重大事项。
+SQUAWK_ASSET = re.compile(
+    r"bitcoin|btc|ethereum|\beth\b|crypto|stablecoin|usdt|usdc|solana|"
+    r"stock|stocks|shares|equit|s&p|nasdaq|dow|futures|"
+    r"bond|yield|treasury|dollar|gold|oil|copper|"
+    r"fed\b|rate (cut|hike)|"
+    r"apple|microsoft|nvidia|tesla|amazon|meta|google|alphabet|openai|"
+    r"boeing|binance|coinbase|microstrategy|strategy inc|blackrock|"
+    r"jpmorgan|goldman|morgan stanley|citigroup|berkshire|"
+    r"\$[A-Z]{2,5}\b|nyse|etf",
+    re.I)
+
+
+def squawk_hit(text):
+    """返回 (要不要推, 等级, 理由)。None 等级表示不推。"""
+    if SQUAWK_ULTRA.search(text):
+        hot = re.search(r"war|nuclear|military|strike|bankrupt|insolven|default|"
+                        r"hack|exploit|drained|de-?peg", text, re.I)
+        return True, ("critical" if hot else "timeSensitive"), "硬事件"
+    if SQUAWK_HARD.search(text) and SQUAWK_ASSET.search(text):
+        return True, "timeSensitive", "动作+标的"
+    return False, None, ""
+
+
+def squawk_round(st):
+    seen = set(st.setdefault("sq_seen", []))
+    base = st.setdefault("sq_max", {})
+    if not st.get("sq_ready"):
+        st["sq_ready"] = True
+        st["sq_baseline"] = True          # 本轮只记水位，不推存量
+
+    pushed = 0
+    for handle, name, tag in SQUAWK:
+        if pushed >= SQUAWK_MAX_PUSH:
+            break
+        try:
+            posts, diag = jina_posts_multi(handle, timeout=18,
+                                           targets=JINA_TARGETS[:2])
+        except Exception as e:
+            print("  [抢发] @%s 异常：%s" % (handle, str(e)[:70]))
+            continue
+        if not posts:
+            print("  [抢发] @%s 没抓到（%s）" % (handle, diag[-110:]))
+            continue
+
+        ids = []
+        for p in posts:
+            try:
+                ids.append((int(p["id"]), p))
+            except (ValueError, TypeError):
+                continue
+        if not ids:
+            continue
+        ids.sort(key=lambda x: x[0])
+        last = max(int(base.get(handle) or 0), 0)
+
+        if st.get("sq_baseline") or last == 0:
+            base[handle] = str(ids[-1][0])
+            print("  [抢发] @%s 建基线 %s" % (handle, base[handle]))
+            continue
+
+        got = 0
+        for iid, p in ids:
+            if pushed >= SQUAWK_MAX_PUSH:
+                break
+            if iid <= last:
+                continue
+            text = vip_clean(p.get("text", ""))
+            if not text or str(iid) in seen:
+                base[handle] = str(max(int(base.get(handle) or 0), iid))
+                continue
+            go, level, why = squawk_hit(text)
+            if not go:
+                seen.add(str(iid))
+                base[handle] = str(max(int(base.get(handle) or 0), iid))
+                continue
+
+            ts = p.get("ts") or 0
+            when = (datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%m-%d %H:%M")
+                    if ts else "刚刚")
+            body = "%s\n\n⚡ %s · %s · %s" % (text, name, tag, when)
+            url = "https://x.com/%s/status/%s" % (handle, iid)
+            okk, msg = R.bark_push(CFG, "⚡ 抢发 · %s" % name, body,
+                                   level, "alarm" if level == "critical" else "bell",
+                                   "抢发", url)
+            print("  [抢发] @%s %s [%s] -> %s"
+                  % (handle, text[:32], why,
+                     "成功" if okk else "失败 " + str(msg)[:40]))
+            if not okk:
+                break
+            seen.add(str(iid))
+            base[handle] = str(max(int(base.get(handle) or 0), iid))
+            pushed += 1
+            got += 1
+        if got == 0:
+            # 没有新推也要推进水位（否则旧推会一直被当成新的重扫）
+            base[handle] = str(max(int(base.get(handle) or 0), ids[-1][0]))
+
+    st.pop("sq_baseline", None)
+    if len(st["sq_seen"]) > 800:
+        st["sq_seen"] = st["sq_seen"][-500:]
+    return pushed
+
+
+# ============================================================
+# 六、日历：T-24h / T-2h / T-15m
 # ============================================================
 def cal_round(st):
     now = datetime.now(BJT)
@@ -768,6 +1065,7 @@ def main():
 
     total = 0
     for name, fn in (("日历", cal_round), ("新闻", news_round),
+                     ("8-K", edgar_round), ("抢发", squawk_round),
                      ("大V", kol_round), ("特别关注", vip_round)):
         try:
             total += fn(st) or 0
@@ -804,7 +1102,7 @@ def main():
                 "有够格的消息才吵你，没有就安静。\n\n"
                 "（这条每 %d 小时最多一条，用来让你确认它没死）"
                 % (int(gap / 3600), CFG["heartbeat_hours"]),
-                "passive", None, "消息雷达", None)
+                "passive", None, "消息雷达", None, False)
             print("  心跳推送 -> %s" % ("成功" if okk else "失败:" + str(msg)[:60]))
             if okk:
                 st["last_alert"] = int(time.time())
