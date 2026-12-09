@@ -1010,6 +1010,9 @@ def vip_round(st):
 
     base = int(st.get("vip_max_id") or 0)
     now_ts = int(time.time())
+    print("  [特别关注] 共 %d 条（ID %d~%d），水位 %d，待推 %d 条"
+          % (len(ids), ids[0][0], top, base,
+             sum(1 for iid, _ in ids if iid > base)))
 
     # 通道断了很久才恢复时，主页上攒了一堆没见过的推。
     # 这时候补发是最差的选择：手机会一次炸出几条几小时前的旧消息，
