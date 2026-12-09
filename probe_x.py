@@ -2,20 +2,86 @@
 """
 上线前真跑：用线上真实网络验证，**不推送任何消息**。
 
-  1. 直连 x.com 的 guest GraphQL（这是新的主通道）
-  2. 三级降级 twitter_posts 的实际结果
-  3. jina 到底从第几次开始限流（刚才 171B 的元凶）
+  0. 抢发通道专项：DeItaone 为什么「抓到 100 条却最新是去年」
+  1. 直连 x.com 的 guest GraphQL
+  3. jina 限流探底
   4. SEC 8-K 逐家查
 """
+import json
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, ".")
 import gh_radar as G
 
+BJT = timezone(timedelta(hours=8))
+
+
+def fmt_ts(ts):
+    if not ts:
+        return "?"
+    return datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%Y-%m-%d %H:%M")
+
+
+def part0():
+    print("=========== 0. 抢发通道专项（先看这个） ===========")
+    for h in ("DeItaone", "TreeNewsFeed"):
+        t0 = time.time()
+        try:
+            posts, diag = G.x_timeline(h, count=40)
+        except Exception as e:
+            print("  %-14s gql 异常：%s" % (h, str(e)[:110]))
+            continue
+        print("  %-14s %4.1fs %3d 条 %s" % (h, time.time() - t0, len(posts), diag))
+        for p in posts[:3]:
+            print("      %s  %s" % (fmt_ts(p.get("ts")),
+                                    p["text"][:56].replace("\n", " ")))
+        if posts:
+            print("      最新=%s  最老=%s" % (fmt_ts(posts[0].get("ts")),
+                                             fmt_ts(posts[-1].get("ts"))))
+
+    print("\n  --- v1.1 statuses/user_timeline（严格时间序，还开着就用它）---")
+    try:
+        tok = G.x_guest()
+        for h in ("DeItaone", "TreeNewsFeed"):
+            url = ("https://api.twitter.com/1.1/statuses/user_timeline.json"
+                   "?screen_name=%s&count=20&tweet_mode=extended"
+                   "&exclude_replies=false&include_rts=true" % h)
+            try:
+                txt = G._http_get(url, G._x_api_headers(tok), timeout=25, retries=1)
+                arr = json.loads(txt)
+                if isinstance(arr, list):
+                    print("  %-14s v1.1 %d 条" % (h, len(arr)))
+                    for it in arr[:3]:
+                        print("      %s  %s" % (
+                            it.get("created_at", "?"),
+                            (it.get("full_text") or "")[:56].replace("\n", " ")))
+                else:
+                    print("  %-14s v1.1 非数组：%s" % (h, str(arr)[:90]))
+            except Exception as e:
+                print("  %-14s v1.1 失败：%s" % (h, str(e)[:120]))
+            time.sleep(1)
+    except Exception as e:
+        print("  v1.1 整段失败：%s" % str(e)[:120])
+
+    print("\n  --- 阅读代理补最新（熬鹰靠它，看现在还通不通）---")
+    for h in ("DeItaone", "thankUcrypto"):
+        t0 = time.time()
+        try:
+            p, d = G.jina_posts_multi(h, timeout=25, targets=G.JINA_TARGETS[:1])
+            print("  %-14s %4.1fs %2d 条 | %s" % (h, time.time() - t0, len(p), d[-140:]))
+            for x in p[:2]:
+                print("      %s  %s" % (fmt_ts(x.get("ts")),
+                                        x["text"][:56].replace("\n", " ")))
+        except Exception as e:
+            print("  %-14s 失败：%s" % (h, str(e)[:120]))
+
 
 def main():
-    print("=========== 1. 直连 x.com 的 guest GraphQL ===========")
+    part0()
+
+    print("\n=========== 1. 直连 x.com 的 guest GraphQL ===========")
     try:
         tok = G.x_guest()
         print("  guest_token 拿到：%s…" % tok[:10])
@@ -35,12 +101,6 @@ def main():
         for p in posts[:3]:
             print("      likes=%-6d %s" % (p["likes"], p["text"][:70].replace("\n", " ")))
         time.sleep(1)
-
-    print("\n=========== 2. 三级降级 twitter_posts ===========")
-    for h in ("thankUcrypto", "DeItaone"):
-        t0 = time.time()
-        p, d = G.twitter_posts(h, timeout=45)
-        print("  %-14s %4.1fs  %d 条 | %s" % (h, time.time() - t0, len(p), d[:260]))
 
     print("\n=========== 3. jina 限流探底（连打 4 次 syndication） ===========")
     for i in range(4):
