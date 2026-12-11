@@ -175,6 +175,26 @@ try:
 except Exception as e:
     print("  skip 联网失败：%s" % str(e)[:60])
 
+print("十四、急砸文案不能用上涨那套（回放 12-10 时发现的）")
+st14 = {}
+ks14 = mk(quiet() + ramp(99.6, 98.2, 10), vols=[1.0] * 290 + [9.0] * 10)
+ev14 = BO.check("ETHUSDT", ks14, st14)
+b14 = ev14[0]["body"] if ev14 else ""
+chk("急砸说「抄底」不说「别追高」", "抄底" in b14 and "别追高" not in b14, b14[-40:])
+chk("急砸说「反抽」不说「回踩」", "反抽" in b14 and "回踩" not in b14, b14[-40:])
+
+print("十五、反抽到位文案：标题说反抽，目标说前低")
+st15 = {"bo": {"ETHUSDT": {"phase": "impulse", "dir": -1, "edge": 99.6,
+                           "peak": 98.2, "peak_at": NOW, "t0": NOW,
+                           "amp": 1.41, "move": -1.4, "eff": 0.8, "vx": 4.0}}}
+ks15 = mk(quiet() + ramp(99.6, 98.2, 10) + [98.6, 98.75, 98.85],
+          vols=[1.0] * 290 + [9.0] * 10 + [2.0, 2.0, 2.0])
+ev15 = BO.check("ETHUSDT", ks15, st15)
+chk("标题是「反抽到位」", bool(ev15) and "反抽到位" in ev15[0]["title"],
+    ev15[0]["title"] if ev15 else None)
+chk("目标说「前低」不说「前高」", bool(ev15) and "前低" in ev15[0]["body"]
+    and "前高" not in ev15[0]["body"], ev15[0]["body"][-60:] if ev15 else None)
+
 print("\n" + "=" * 50)
 print("  爆发探测器自检：%d 通过 / %d 失败" % (N[0] - BAD[0], BAD[0]))
 print("=" * 50)

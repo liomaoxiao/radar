@@ -120,11 +120,13 @@ def check(sym, ks, st):
                 "body": ("现价 %s · 前 1 小时%s %s（区间 %.2f%%）\n"
                          "10 分钟走了 %.2f%% · 量能 %.1f× · 效率 %.2f\n"
                          "（效率越接近 1 越是单边，来回震的只有 0.2~0.3）\n"
-                         "别追高。等回踩 %.0f~%.0f%% 我再叫你。"
+                         "%s"
                          % (_fmt(cur), "上沿" if d > 0 else "下沿",
                             _fmt(m["hi"] if d > 0 else m["lo"]), m["width"],
                             abs(m["move"]), m["vx"], m["eff"],
-                            PULL_MIN * 100, PULL_MAX * 100)),
+                            ("别追高。等回踩 %.0f~%.0f%% 我再叫你。" % (PULL_MIN * 100, PULL_MAX * 100))
+                            if d > 0 else
+                            ("别急着抄底。等反抽 %.0f~%.0f%% 我再叫你。" % (PULL_MIN * 100, PULL_MAX * 100)))),
             })
         return out
 
@@ -161,16 +163,21 @@ def check(sym, ks, st):
                 s["done_at"] = now
                 out.append({
                     "kind": "回踩", "dir": d, "level": 1,
-                    "title": "🎯 %s 回踩到位（回撤 %.0f%%）" % (nm, retr * 100),
-                    "body": ("刚才 10 分钟%s了 %.2f%%，冲到 %s\n"
-                             "现在回撤 %.0f%% 到 %s，量能 %.1f×\n"
+                    "title": "🎯 %s %s（%s %.0f%%）"
+                             % (nm, "回踩到位" if d > 0 else "反抽到位",
+                                "回撤" if d > 0 else "反弹", retr * 100),
+                    "body": ("刚才 10 分钟%s了 %.2f%%，%s %s\n"
+                             "现在%s %.0f%% 到 %s，量能 %.1f×\n"
                              "参考进场 %s · 止损 %s（-%.2f%%）\n"
-                             "第一目标 %s（前高）· 第二目标 %s\n"
-                             "缩量回踩才接；放量砸回来的别接。"
+                             "第一目标 %s（%s）· 第二目标 %s\n"
+                             "%s"
                              % ("拉" if d > 0 else "砸", abs(s.get("move", 0)),
-                                _fmt(s["peak"]), retr * 100, _fmt(cur),
+                                "冲到" if d > 0 else "砸到", _fmt(s["peak"]),
+                                "回撤" if d > 0 else "反抽", retr * 100, _fmt(cur),
                                 m["vx"], _fmt(cur), _fmt(stop), risk,
-                                _fmt(s["peak"]), _fmt(tgt2))),
+                                _fmt(s["peak"]), "前高" if d > 0 else "前低", _fmt(tgt2),
+                                "缩量回踩才接；放量砸回来的别接。" if d > 0
+                                else "缩量反抽才接；放量拉回去的别接。")),
                 })
         return out
 
