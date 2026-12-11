@@ -1186,6 +1186,53 @@ def vip_round(st):
 #   这是「演示」，不是「消费消息」。水位一动不动，
 #   正式轮次该推什么还推什么，两边互不干扰。
 # ============================================================
+def demo_push(st):
+    """样例推送：仓库根目录的 DEMO_PUSH 里写一行 JSON，下一轮原样推到你手机。
+
+    为什么另开一个开关：DEMO_N 推的是熬鹰的推文，X 那条通道在 GitHub 上
+    被 403 挡着，想确认「消息长什么样 / 通道通不通」就没辙了。
+    这个不依赖任何外部源，纯粹验证 Bark 通道和排版。
+
+    格式（一行一条，tag 用来防重复）：
+        {"tag":"1211a","level":"active","sound":"bell","title":"…","body":"…"}
+    level: active（响一声）/ timeSensitive（穿透静音）/ passive（静默）
+    """
+    path = os.path.join(HERE, "DEMO_PUSH")
+    if not os.path.exists(path):
+        return 0
+    done = list(st.get("demo_push_done") or [])
+    pushed = 0
+    try:
+        lines = open(path, "r", encoding="utf-8").read().splitlines()
+    except Exception:
+        return 0
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            it = json.loads(line)
+        except Exception:
+            print("  [样例] 这行不是 JSON，跳过：%s" % line[:40])
+            continue
+        tag = str(it.get("tag") or "").strip()
+        if not tag or tag in done:
+            continue
+        lvl = it.get("level") or "active"
+        snd = it.get("sound")
+        if snd is None:
+            snd = "alarm" if lvl == "timeSensitive" else ("bell" if lvl == "active" else "")
+        okk, msg = R.bark_push(CFG, it.get("title") or "样例", it.get("body") or "",
+                               lvl, snd, "消息雷达", None, False)
+        print("  [样例] %s -> %s" % (tag, "成功" if okk else "失败 " + str(msg)[:50]))
+        if okk:
+            pushed += 1
+            done.append(tag)
+            st["demo_push_done"] = done[-50:]
+            save_state(st)
+    return pushed
+
+
 def demo_round(st):
     path = os.path.join(HERE, "DEMO_N")
     if not os.path.exists(path):
@@ -1916,7 +1963,7 @@ def main():
                      ("金十", jin10_round),
                      ("8-K", edgar_round), ("抢发", squawk_round),
                      ("大V", kol_round), ("特别关注", vip_round),
-                     ("手动", demo_round)):
+                     ("手动", demo_round), ("样例", demo_push)):
         try:
             total += fn(st) or 0
         except Exception:
