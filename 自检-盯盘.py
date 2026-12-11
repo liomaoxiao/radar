@@ -153,6 +153,55 @@ st8 = {"pw_ready": True, "pw_cool": {}}
 n8 = PW.watch(st8, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
 chk("一上一下 → 推 2 条", n8 == 2, "实际 %d 条" % n8)
 
+def _quiet(n=290, px=100.0, amp=0.4):
+    """前 n 根在 px±amp 之间来回（死水）。"""
+    return [px + (amp if i % 2 else -amp) for i in range(n)]
+
+def _ramp(a, b, n):
+    return [a + (b - a) * (i + 1) / n for i in range(n)]
+
+def _mkv(closes, vols):
+    ks = mk(closes)
+    for i, v in enumerate(vols):
+        ks[i]["v"] = v
+    return ks
+
+print("\n九、「差一点」（0.7~1.0%）→ 静默提示，不响铃")
+calls = []
+R.bark_push = lambda *a, **k: (calls.append({"title": a[1], "body": a[2],
+                                             "lvl": a[3], "snd": a[4]}), (True, ""))[1]
+PW.SYMS = ("BTCUSDT",)
+PW.klines = lambda sym, **kw: _mkv(_quiet() + _ramp(100.4, 101.25, 10), [1.0] * 290 + [6.0] * 10)   # 0.85% 放量破区间
+st9 = {"pw_ready": True, "pw_cool": {}}
+n9 = PW.watch(st9, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("0.85% 放量 → 推 1 条", n9 == 1, "实际 %d" % n9)
+chk("level=passive（不响铃不亮屏）", bool(calls) and calls[-1]["lvl"] == "passive",
+    calls[-1] if calls else None)
+chk("sound 为空（完全静音）", bool(calls) and calls[-1]["snd"] == "", calls[-1] if calls else None)
+chk("标题明说「还没到线」", bool(calls) and "还没到线" in calls[-1]["title"],
+    calls[-1]["title"] if calls else None)
+
+print("\n十、不够 0.7% 或没破区间 → 连静默都不发")
+calls.clear()
+PW.klines = lambda sym, **kw: _mkv(_quiet() + _ramp(100.4, 100.9, 10), [1.0] * 290 + [6.0] * 10)    # 只涨 0.5%
+st10 = {"pw_ready": True, "pw_cool": {}}
+n10 = PW.watch(st10, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("0.5% → 不推", n10 == 0, "实际 %d" % n10)
+
+print("\n十一、本轮已有真信号 → 弱信号全丢掉（不重复打扰）")
+calls.clear()
+def _mk3(sym, **kw):
+    if sym == "BTCUSDT":
+        return _mkv(_quiet() + _ramp(100.4, 101.8, 10), [1.0] * 290 + [9.0] * 10)   # 1.4% 强
+    return _mkv(_quiet() + _ramp(100.4, 101.25, 10), [1.0] * 290 + [6.0] * 10)  # 0.85% 弱
+PW.SYMS = _orig_syms
+PW.klines = _mk3
+st11 = {"pw_ready": True, "pw_cool": {}}
+n11 = PW.watch(st11, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("只推 1 条（强的那条）", n11 == 1, "实际 %d" % n11)
+chk("不是 passive（是真信号）", bool(calls) and calls[-1]["lvl"] != "passive",
+    calls[-1]["lvl"] if calls else None)
+
 print("\n" + "=" * 50)
 print("  盯盘自检：%d 通过 / %d 失败" % (OK, FAIL))
 print("=" * 50)

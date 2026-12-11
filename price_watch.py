@@ -57,6 +57,12 @@ VOL_X = 4.0           # 量能倍数（当前分钟 vs 前 20 分钟均量）
 
 COOL_SEC = 20 * 60    # 同标的同方向同档位，20 分钟内不重复推
 
+# 「差一点」档：0.7%~1.0% 的放量单边。实测 BTC 0.63 条/天 + ETH 0.88 条/天，
+# 合并后一天约 1 条 —— 用静默通知发，不响铃不亮屏，你翻手机才看得到。
+WEAK_MIN = 0.70
+WEAK_VX = 3.0
+WEAK_COOL = 30 * 60
+
 _OPENER = None
 
 
@@ -169,6 +175,38 @@ def compose(sym, ev):
     return title, body
 
 
+def weak(sym, ks):
+    """够不上响铃，但确实是放量单边走 —— 静默留个痕，别让你错过前半段。
+
+    为什么要这一档：1.0% 那条线是按「一天 1~2 次」定的，代价是 0.9% 的
+    放量砸盘会被吞掉（12-11 15:48 那波就是这样，BTC 0.89% / ETH 0.85%）。
+    降到 0.8% 会吵，所以改成「不响铃、但留一条」。
+    """
+    if len(ks) < 140:
+        return None
+    seg = ks[-11:]
+    c0, c1 = seg[0]["c"], seg[-1]["c"]
+    mv = (c1 - c0) / c0 * 100
+    if not (WEAK_MIN <= abs(mv) < BO.BURST_MIN):
+        return None
+    path = sum(abs(seg[j]["c"] - seg[j-1]["c"]) for j in range(1, len(seg))) / c0 * 100
+    if not path or abs(mv) / path < BO.EFF_MIN:
+        return None
+    recent = sum(k["v"] for k in ks[-10:]) / 10
+    base = sum(k["v"] for k in ks[-130:-10]) / 120
+    vx = recent / base if base else 0
+    if vx < WEAK_VX:
+        return None
+    rng = ks[-70:-10]
+    hi = max(k["h"] for k in rng)
+    lo = min(k["l"] for k in rng)
+    d = 1 if c1 > hi else (-1 if c1 < lo else 0)
+    if not d:
+        return None
+    return {"dir": d, "move": mv, "vx": vx, "eff": abs(mv) / path,
+            "edge": hi if d > 0 else lo}
+
+
 def watch(st, cfg, seconds=240, step=12, log=print):
     """在 Actions 那一轮的空档里连续盯 seconds 秒，每 step 秒看一次。
 
@@ -219,6 +257,27 @@ def watch(st, cfg, seconds=240, step=12, log=print):
                         "sym": sym, "title": title, "body": body, "key": key,
                         "amp": abs(ev.get("r3") or ev.get("r15") or 0), "tag": "行情",
                     })
+            else:
+                # 「差一点」：不响铃，静默留一条，免得你错过前半段
+                wk = weak(sym, ks)
+                if wk:
+                    wkey = "%s|弱|%d" % (sym, wk["dir"])
+                    if cool.get(wkey, 0) <= now:
+                        nmw = NAME.get(sym, sym)
+                        batch.append({
+                            "kind": "弱信号", "dir": wk["dir"], "level": 0,
+                            "sym": sym, "key": wkey, "amp": abs(wk["move"]),
+                            "tag": "行情", "weak": True,
+                            "title": "👀 %s 在动，还没到线（10分钟 %s%.2f%%）"
+                                     % (nmw, "+" if wk["dir"] > 0 else "-", abs(wk["move"])),
+                            "body": ("现价 %s · 前 1 小时%s %s\n"
+                                     "量能 %.1f× · 效率 %.2f（单边，不是来回震）\n"
+                                     "到 %.2f%% 我就正式叫你。"
+                                     % (_fmt_price(ks[-1]["c"]),
+                                        "上沿" if wk["dir"] > 0 else "下沿",
+                                        _fmt_price(wk["edge"]), wk["vx"], wk["eff"],
+                                        BO.BURST_MIN)),
+                        })
 
             # ② 平静后启动 / 回踩：要看 4 小时，用完整 K 线
             try:
@@ -234,6 +293,9 @@ def watch(st, cfg, seconds=240, step=12, log=print):
                 log("  [启动] 异常：%s" % traceback.format_exc()[-300:])
 
         # ---------- 统一发送：同 kind 同方向的多品种合成一条 ----------
+        # 本轮只要有真信号，弱信号就全丢掉 —— 反正已经喊你来看盘了
+        if any(not it.get("weak") for it in batch):
+            batch = [it for it in batch if not it.get("weak")]
         groups = {}
         for it in batch:
             # 回踩不合并：每个品种进场价/止损都不一样，合并会误导
@@ -250,12 +312,15 @@ def watch(st, cfg, seconds=240, step=12, log=print):
                 body += "\n另外 " + " · ".join(
                     "%s 同向，%.2f%%" % (NAME.get(o["sym"], o["sym"]), o["amp"])
                     for o in items[1:]) + "（同步行情，一起看）"
-            lvl = "timeSensitive" if main["level"] == 2 else "active"
-            snd = "alarm" if main["level"] == 2 else "bell"
+            if main.get("weak"):
+                lvl, snd = "passive", ""      # 静默：不响铃不亮屏，翻手机才看到
+            else:
+                lvl = "timeSensitive" if main["level"] == 2 else "active"
+                snd = "alarm" if main["level"] == 2 else "bell"
             ok, msg = R.bark_push(cfg, title, body, lvl, snd, main["tag"], None, False)
             now2 = time.time()
             for it in items:
-                cool[it["key"]] = now2 + COOL_SEC
+                cool[it["key"]] = now2 + (WEAK_COOL if it.get("weak") else COOL_SEC)
             log("  [盯盘] %s %s%s -> %s"
                 % ("+".join(i["sym"] for i in items), main["kind"],
                    "（合并 %d 个品种）" % len(items) if len(items) > 1 else "",
