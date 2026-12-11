@@ -166,19 +166,32 @@ def _mkv(closes, vols):
         ks[i]["v"] = v
     return ks
 
-print("\n九、「差一点」（0.7~1.0%）→ 静默提示，不响铃")
+print("\n九、「差一点」（0.7~1.0% 但不够精锐）→ 静默提示，不响铃")
 calls = []
 R.bark_push = lambda *a, **k: (calls.append({"title": a[1], "body": a[2],
                                              "lvl": a[3], "snd": a[4]}), (True, ""))[1]
 PW.SYMS = ("BTCUSDT",)
-PW.klines = lambda sym, **kw: _mkv(_quiet() + _ramp(100.4, 101.25, 10), [1.0] * 290 + [6.0] * 10)   # 0.85% 放量破区间
+PW.klines = lambda sym, **kw: _mkv(_quiet() + _ramp(100.4, 101.15, 10), [1.0] * 290 + [6.0] * 10)   # 0.75% 放量破区间
 st9 = {"pw_ready": True, "pw_cool": {}}
 n9 = PW.watch(st9, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
-chk("0.85% 放量 → 推 1 条", n9 == 1, "实际 %d" % n9)
+chk("0.75% 放量 → 推 1 条", n9 == 1, "实际 %d" % n9)
 chk("level=passive（不响铃不亮屏）", bool(calls) and calls[-1]["lvl"] == "passive",
     calls[-1] if calls else None)
 chk("sound 为空（完全静音）", bool(calls) and calls[-1]["snd"] == "", calls[-1] if calls else None)
 chk("标题明说「还没到线」", bool(calls) and "还没到线" in calls[-1]["title"],
+    calls[-1]["title"] if calls else None)
+
+print("\n九之二、0.86% 但效率 1.00 + 量能 3.8× → 精锐档，正常响铃")
+calls.clear()
+# 12-11 15:48 那波的真实形状：差 0.11 个点没到普通档，但干净得像刀切
+PW.klines = lambda sym, **kw: _mkv(_quiet() + _ramp(100.4, 101.26, 10), [1.0] * 290 + [3.8] * 10)
+st9b = {"pw_ready": True, "pw_cool": {}}
+n9b = PW.watch(st9b, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("0.86% 干净单边 → 推 1 条", n9b == 1, "实际 %d" % n9b)
+chk("不是 passive（这个要响）", bool(calls) and calls[-1]["lvl"] != "passive",
+    calls[-1] if calls else None)
+chk("标题是「急拉」不是「还没到线」",
+    bool(calls) and "急拉" in calls[-1]["title"] and "还没到线" not in calls[-1]["title"],
     calls[-1]["title"] if calls else None)
 
 print("\n十、不够 0.7% 或没破区间 → 连静默都不发")
@@ -193,7 +206,7 @@ calls.clear()
 def _mk3(sym, **kw):
     if sym == "BTCUSDT":
         return _mkv(_quiet() + _ramp(100.4, 101.8, 10), [1.0] * 290 + [9.0] * 10)   # 1.4% 强
-    return _mkv(_quiet() + _ramp(100.4, 101.25, 10), [1.0] * 290 + [6.0] * 10)  # 0.85% 弱
+    return _mkv(_quiet() + _ramp(100.4, 101.15, 10), [1.0] * 290 + [6.0] * 10)  # 0.75% 弱
 PW.SYMS = _orig_syms
 PW.klines = _mk3
 st11 = {"pw_ready": True, "pw_cool": {}}
