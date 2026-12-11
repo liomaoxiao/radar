@@ -87,6 +87,12 @@ def check(sym, ks, st):
     now = time.time()
     nm = NAME.get(sym, sym)
     phase = s.get("phase") or "idle"
+    # 兼容旧版残留：v1（横盘 4 小时那版）会往 state 里写 "armed"。
+    # 新状态机没有这个分支，不清理的话会永远卡在 armed、一条都不推 —— 完美静默。
+    if phase not in ("idle", "done", "impulse"):
+        s.clear()
+        phase = "idle"
+        s["phase"] = "idle"
     cur = m["cur"]
 
     # ---------- 1. 爆发 ----------

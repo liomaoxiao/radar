@@ -151,6 +151,15 @@ ev11 = BO.check("BTCUSDT", ks11, st11)
 chk("超时复位且不推", ev11 == [] and st11["bo"]["BTCUSDT"].get("phase") == "idle",
     st11["bo"]["BTCUSDT"])
 
+print("十三、旧版残留 armed 能自愈（不然后永远卡死）")
+st13 = {"bo": {"BTCUSDT": {"phase": "armed", "hi": 100.4, "lo": 99.6,
+                           "quiet": 0.8, "quiet_h": 4.0}}}
+ks13 = mk(quiet() + ramp(100.4, 101.7, 10), vols=[1.0] * 290 + [9.0] * 10)
+ev13 = BO.check("BTCUSDT", ks13, st13)
+chk("armed 残留被清掉", st13["bo"]["BTCUSDT"].get("phase") != "armed",
+    st13["bo"]["BTCUSDT"])
+chk("清理后照常能触发", len(ev13) == 1 and ev13[0]["kind"] == "爆发", ev13)
+
 print("十二、真实数据冒烟（联网，失败跳过）")
 try:
     import price_watch as PW
