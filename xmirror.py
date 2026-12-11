@@ -37,6 +37,7 @@ teapawt.org 抓到 @DeItaone 11 小时内的推文（Jensen Huang 被起诉那�
 
 import gzip
 import io
+import json
 import re
 import time
 import urllib.error
@@ -245,7 +246,16 @@ def timeline(handle, st=None, timeout=15, tries=4, cfg=None):
     dead = dict(st.get("xm_dead") or {})
     now = int(time.time())
     log, got = [], []
-    for host in order(st, handle)[:tries]:
+
+    # 全在冷却里就别再试：11 个域名 × 超时会把一轮拖到 80 秒，
+    # 而这段时间本来是够网页通道把最新推拿回来的。
+    cand = order(st, handle)[:tries]
+    hot = [h for h in cand if dead.get(h, 0) < now]
+    if not hot:
+        st["xm_dead"] = dead
+        return [], "镜像全在冷却中（上轮被限流/挂）"
+
+    for host in hot:
         t0 = time.time()
         try:
             html = _get(host, handle, timeout=timeout, cfg=cfg)
@@ -273,6 +283,137 @@ def timeline(handle, st=None, timeout=15, tries=4, cfg=None):
 
     got.sort(key=lambda p: int(p["id"]))
     return got, " | ".join(log)
+
+
+# ============================================================
+# 网页 RSC 通道 —— 一手源，不经过任何镜像站
+# ============================================================
+# 为什么要有这一路：镜像站是别人的服务，会被限流（2026-12-11 实测
+# 11 个域名全部 429），一挂就等于整个 X 通道哑掉。
+# x.com 自己的用户主页 HTML 里带 RSC 流式 payload，未登录也能读到
+# 前若干条推（含 ID、精确时间、正文、互动数），不需要 cookie、不需要 key。
+# 这一路是「别人挂了我也能活」的底，所以排在做完镜像之后立刻试。
+#
+# 实测 2026-12-11 12:54 BJT：@thankUcrypto 6 条（最新 10:09，2.7 小时前）、
+# @DeItaone 5 条 —— 与真实发帖时间一致。
+
+_DEC = json.JSONDecoder()
+_WEB_TRACE = ('"__typename":"Tweet"', '\\"__typename\\":\\"Tweet\\"')
+
+
+def _rsc_blobs(html):
+    """RSC payload 里的数据被转义过两层，先把 value:"..." 解出来。"""
+    out = []
+    for m in re.finditer(r'value:"', html):
+        try:
+            s, _ = _DEC.raw_decode(html[m.end() - 1:])
+        except Exception:
+            continue
+        if "TimelineTweet" in s or any(k in s for k in _WEB_TRACE):
+            out.append(s)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def parse_web(html, handle):
+    """从 x.com 主页 HTML 里解出推文（按时间倒序）。结构同 kol.py。"""
+    blobs = _rsc_blobs(html)
+    if not blobs:
+        return []
+    raw = []
+    for b in blobs:
+        try:
+            d = json.loads(b)
+        except Exception:
+            continue
+        found = []
+
+        def walk(o):
+            if isinstance(o, dict):
+                if o.get("__typename") == "Tweet" and ("details" in o or "legacy" in o):
+                    found.append(o)
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+
+        walk(d)
+        if found:
+            raw = found
+            break
+    if not raw:
+        return []
+
+    out, seen = [], set()
+    for t in raw:
+        tid = t.get("rest_id")
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        det = t.get("details") or {}
+        cnt = t.get("counts") or {}
+        lg = t.get("legacy") or {}
+        u = ((t.get("core") or {}).get("user_results") or {}).get("result") or {}
+        core = u.get("core") or {}
+
+        text = det.get("full_text") or lg.get("full_text") or ""
+        ts = int(det.get("created_at_ms") or 0)
+        if not ts:
+            try:
+                from email.utils import parsedate_to_datetime
+                ts = int(parsedate_to_datetime(lg.get("created_at") or "")
+                         .timestamp() * 1000)
+            except Exception:
+                ts = 0
+
+        out.append({
+            "id": str(tid),
+            "text": text[:1200],
+            "ts": ts,
+            "likes": int(cnt.get("favorite_count") or lg.get("favorite_count") or 0),
+            "rts": int(cnt.get("retweet_count") or lg.get("retweet_count") or 0),
+            "replies": int(cnt.get("reply_count") or lg.get("reply_count") or 0),
+            "quotes": int(cnt.get("quote_count") or lg.get("quote_count") or 0),
+            "author": core.get("screen_name") or handle.lstrip("@"),
+            "author_name": core.get("name") or "",
+            "followers": int((u.get("relationship_counts") or {}).get("followers") or 0),
+            "is_reply": bool(lg.get("in_reply_to_status_id_str")),
+            "is_rt": bool(lg.get("retweeted_status_result")),
+        })
+    out.sort(key=lambda p: -p["ts"])
+    return out
+
+
+def timeline_web(handle, timeout=20, cfg=None):
+    """抓 x.com 主页 RSC。返回 (posts, 诊断字符串)，与 timeline() 同签名。
+
+    抓不到就是抓不到 —— 明确说清是被登录墙拦了还是网络不通，
+    不假装在跑（这条通道静默失败过一次，代价是一整天的推送都没了）。
+    """
+    t0 = time.time()
+    html = ""
+    last_err = ""
+    for attempt in range(2):
+        try:
+            html = _get("x.com", handle, timeout=timeout, cfg=cfg)
+        except Exception as e:
+            last_err = str(e)[:60]
+            html = ""
+        if html:
+            posts = parse_web(html, handle)
+            if posts:
+                newest = max((p["ts"] for p in posts if p["ts"]), default=0)
+                age = int((time.time() * 1000 - newest) / 60000) if newest else -1
+                return posts, "RSC %d条 最新%d分钟前 %.1fs" % (
+                    len(posts), age, time.time() - t0)
+        # x.com 偶发给一次登录墙/空页，隔一下再要一次就正常了
+        if attempt == 0:
+            time.sleep(1.2)
+    if not html:
+        return [], "网页失败 %s" % (last_err or "空")
+    hint = "登录墙" if ("/login" in html or "Log in to X" in html) else "0条"
+    return [], "网页 %dKB/%s" % (len(html) // 1024, hint)
 
 
 if __name__ == "__main__":

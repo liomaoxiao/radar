@@ -31,6 +31,15 @@ if HERE not in sys.path:
 
 import xmirror as XM          # X 镜像通道（拿「最新」的唯一免费办法）
 
+# 中文侧：金十 + 中英对照 + 「中文圈跟进没」。
+# 单独 try 一层：万一哪天文件没传上去 / 传错版本，宁可少一个中文源，
+# 也不能让整个雷达起不来 —— 主通道（新闻、抢发、8-K）才是命根子。
+try:
+    import zh_hub as ZH
+except Exception as _ze:
+    ZH = None
+    print("[warn] zh_hub 没加载上（金十/翻译/窗口标签会关闭）：%s" % _ze)
+
 # xmirror 的实例健康记忆挂在这上面，由 main() 注入本轮 state，
 # 这样「哪个域名好用」能跨轮记住，不用每轮重新撞一遍墙。
 XM_ST = {}
@@ -352,6 +361,11 @@ def news_round(st):
             level, sound = "timeSensitive", "bell"
 
         lines = [ev["title"]]
+        # 英文源（美联储 / SEC / The Block…）的标题直接给中文读者看是半截的，
+        # 标题下面补一行译文，位置不动 —— 原文仍是主体。
+        _zl = zh_line(ev["title"])
+        if _zl:
+            lines += ["", _zl]
         # 大事件必须带「砸到谁」—— 只报事件不说影响面，等于没说
         if ev.get("assets"):
             lines.append("")
@@ -805,10 +819,14 @@ def twitter_posts(handle, timeout=45, md_fallback=True, use_jina=True,
        点赞/转推/浏览。实测 2026-12-09：@unusual_whales 延迟 32 分钟，
        @elonmusk 延迟 2 小时 —— 够用了。
 
-    ② gql：条数多、带点赞，但时间线按热度排（DeItaone 最新停在 2025-11，
-       100 条横跨 2021~2025）。只当镜像全挂时的备用，不能拿它定水位。
+    ② 网页 RSC（x.com 主页 HTML 里的一手数据）—— 镜像站是别人的服务，
+       会被 429 限流（2026-12-11 实测 11 个域名全挂，X 通道整整哑了一天）。
+       这一路不靠任何第三方，0.8 秒能拿回最新 5~6 条，是真正的底线。
 
-    ③ syndication：时间序，但对大号只给热门；吃 jina 额度。垫底。
+    ③ gql：条数多、带点赞，但时间线按热度排（DeItaone 最新停在 2025-11，
+       100 条横跨 2021~2025）。不能拿它定水位。
+
+    ④ syndication：时间序，但对大号只给热门；吃 jina 额度。垫底。
     """
     diags = []
 
@@ -822,6 +840,17 @@ def twitter_posts(handle, timeout=45, md_fallback=True, use_jina=True,
         diags.append("镜像 " + dm)
     except Exception as e:
         diags.append("镜像 %s" % str(e)[:70])
+
+    # ② 网页 RSC（x.com 主页一手抓）—— 镜像站被限流时唯一还活着的一路。
+    # 2026-12-11 实测：镜像 11 个域名全 429，而这一路 0.8 秒拿回最新 5~6 条，
+    # @unusual_whales 只慢 8 分钟。它不需要 cookie / key，也不看别人脸色。
+    try:
+        w, dw = XM.timeline_web(handle, timeout=min(timeout, 20), cfg=CFG)
+        if w:
+            return w, " | ".join(diags + [dw])
+        diags.append(dw)
+    except Exception as e:
+        diags.append("网页 %s" % str(e)[:60])
 
     posts = []
 
@@ -934,7 +963,11 @@ def kol_round(st):
                 continue
 
             head = "🐦 %s · %d分 %s" % (k["name"], a["score"], a["dir"])
-            lines = [KOL.clean_text(p["text"], 220)]
+            _kt = KOL.clean_text(p["text"], 220)
+            lines = [_kt]
+            _zl = zh_line(_kt)
+            if _zl:
+                lines += ["", _zl]
             if a.get("coins"):
                 lines.append("涉及：" + "/".join(a["coins"][:5]))
             if a.get("reasons"):
@@ -1120,7 +1153,7 @@ def vip_round(st):
         when = (datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%m-%d %H:%M")
                 if ts else "刚刚")
         kind = "转推" if p.get("is_rt") else "新推"
-        body = "%s\n\n🕐 %s · 点通知打开原推" % (text, when)
+        body = en_body(text, ts, "🕐 %s · 点通知打开原推" % when)
         url = (KOL.tweet_url(VIP_HANDLE, str(iid)) if KOL else
                "https://x.com/%s/status/%s" % (VIP_HANDLE, iid))
         okk, msg = R.bark_push(CFG, "🦅 %s · %s" % (VIP_NAME, kind),
@@ -1203,7 +1236,7 @@ def demo_round(st):
         kind = "转推" if p.get("is_rt") else "新推"
         okk, msg = R.bark_push(
             CFG, "🦅 %s · %s" % (VIP_NAME, kind),
-            "%s\n\n🕐 %s · 点通知打开原推" % (text, when),
+            en_body(text, ts, "🕐 %s · 点通知打开原推" % when),
             "timeSensitive", "bell", VIP_NAME,
             "https://x.com/%s/status/%s" % (VIP_HANDLE, iid))
         print("  [手动] 推文 %d -> %s"
@@ -1437,6 +1470,141 @@ def edgar_round(st):
 #   2) HARD：辞职/降级/起诉/并购/清算/暴跌 —— 还必须同时提到具体资产才推
 # 两条都不中 -> 一条都不推（每天大量宏观闲聊就死在这一步）
 # ============================================================
+# ------------------------------------------------------------
+# 英文快讯的正文：原文在上，中文在下
+# ------------------------------------------------------------
+def zh_line(text):
+    """英文 → 「🀄 中文」这一行；翻不出来就返回空串。
+
+    新闻标题和大V推文用这个，不用 en_body 那套完整版：
+    它们本来就有自己的正文结构（影响、来源、命中），
+    只需要在标题下面补一行中文，不要重排。
+    """
+    if ZH is None:
+        return ""
+    try:
+        zh = ZH.en2zh(text, CFG)
+    except Exception:
+        zh = ""
+    return ("🀄 " + zh) if zh else ""
+
+
+def en_body(text, ts, tail="", with_window=False):
+    """英文快讯 → 给中文读者看的正文。
+
+    形态是固定的：**上面英文原文，下面中文**。
+      · 原文一字不改 —— 它既是你「抢先」的证据，也是对译文的底本；
+      · 中文只做辅助阅读，翻不出来就只给英文（宁可难读，不可慢）；
+      · with_window=True 再补一行「中文圈跟没跟进」，
+        这是抢发通道唯一真正值钱的附加信息：**还有没有人不知道**。
+
+    翻译耗时 0.5~1 秒，一轮最多两三条，不心疼。
+    但它绝不能阻塞推送：任何异常都退化成「只有英文」。
+    """
+    body = (text or "").strip()
+    try:
+        zh = ZH.en2zh(body, CFG) if ZH else ""
+    except Exception:
+        zh = ""
+    if zh:
+        body += "\n\n🀄 " + zh
+    if with_window and ZH is not None:
+        items = ZH.jin10_cached()
+        if items:
+            try:
+                wt, _w = ZH.window_tag(text, ts, items)
+                if wt:
+                    body += "\n" + wt
+            except Exception:
+                pass
+        else:
+            body += "\n🇨🇳 中文侧暂不可用（金十没抓到，本轮不判窗口）"
+    if tail:
+        body += "\n\n" + tail
+    return body
+
+
+# ============================================================
+# 五、金十快讯（中文侧）
+# ------------------------------------------------------------
+# 两个身份，同一份数据：
+#   ① 你的一条中文快讯源 —— 中文财经里最快的一档，实测 1 分钟内上页；
+#   ② 「中文圈知道了没有」的标尺 —— 别的源推给你时，用它量窗口还剩多少。
+#
+# 为什么不能只信金十自己的 important 标记：
+#   实测它标 important=1 的大半是国内期货盯盘（沪银、PX、食糖），
+#   跟美股 / 加密没关系。所以筛选走的是「黑天鹅规则 + 财经日程」，
+#   跟国内期货那条线彻底分开。
+# ============================================================
+def jin10_round(st):
+    if ZH is None:
+        print("  [金十] 模块没加载上，跳过")
+        return 0
+    items = ZH.jin10_cached()
+    if not items:
+        print("  [金十] 抓不到（%s）" % (ZH.jin10_error() or "未知原因"))
+        return 0
+
+    if not st.get("j10_ready"):
+        st["j10_ready"] = True
+        st["j10_seen"] = [it["id"] for it in items[:60]]
+        print("  [金十] 建基线 %d 条（最新 %s）"
+              % (len(items), time.strftime("%H:%M:%S",
+                                           time.localtime(items[0]["ts"]))))
+        # 不在这一环里 save_state：main 每跑完一步就落盘，
+        # 各 round 自己写盘会和它抢，也把「单独测一轮」变得没法测。
+        return 0
+
+    seen = set(st.setdefault("j10_seen", []))
+    now = time.time()
+    # 积压保护：一轮冒出十几条新的（比如刚恢复）时，只推最新的，
+    # 其余直接消费掉 —— 一堆一小时前的快讯连炸手机毫无意义。
+    fresh = [it for it in items if it["id"] not in seen]
+    if len(fresh) > 8:
+        print("  [金十] 积压 %d 条，只处理最新 3 条" % len(fresh))
+        for it in fresh[3:]:
+            seen.add(it["id"])
+        fresh = fresh[:3]
+
+    pushed = 0
+    for it in fresh:
+        if pushed >= ZH.J10_MAX_PUSH:
+            break
+        if it["ts"] and now - it["ts"] > ZH.J10_MAX_AGE:
+            seen.add(it["id"])            # 太老，消费掉不推
+            continue
+        # 判断和正文都用清洗后的文本（金十长稿里夹着 <b>、<font class=...>，
+        # 不清洗直接进通知，手机上一堆尖括号）
+        clean = ZH.j10_clean(it["text"])
+        go, lv, why, assets, note = ZH.j10_worth(it["text"])
+        if not go:
+            seen.add(it["id"])
+            continue
+
+        when = (datetime.fromtimestamp(it["ts"], BJT).strftime("%m-%d %H:%M")
+                if it["ts"] else "刚刚")
+        body = clean
+        if len(body) > ZH.J10_BODY_MAX:
+            body = body[:ZH.J10_BODY_MAX].rstrip() + "…"
+        if assets:
+            body += "\n\n📌 " + assets
+        if note:
+            body += "\n" + note[:120]
+        body += "\n\n🇨🇳 金十 · %s" % when
+        title = "🇨🇳 金十 · %s" % ("突发" if lv == "critical" else "快讯")
+        okk, msg = R.bark_push(CFG, title, body, lv,
+                               "alarm" if lv == "critical" else "bell",
+                               "金十中文", None)
+        print("  [金十] %s [%s] -> %s"
+              % (it["text"][:34], why, "成功" if okk else "失败 " + str(msg)[:40]))
+        seen.add(it["id"])
+        if okk:
+            pushed += 1
+
+    st["j10_seen"] = list(seen)[-400:]
+    return pushed
+
+
 SQUAWK = [
     ("DeItaone", "Walter Bloomberg", "财经", "x"),
     ("tree_news", "Tree News", "币圈", "tg"),
@@ -1632,7 +1800,8 @@ def squawk_round(st):
             ts = p.get("ts") or 0
             when = (datetime.fromtimestamp(ts / 1000.0, BJT).strftime("%m-%d %H:%M")
                     if ts else "刚刚")
-            body = "%s\n\n⚡ %s · %s · %s" % (text, name, tag, when)
+            body = en_body(text, ts, "⚡ %s · %s · %s" % (name, tag, when),
+                           with_window=True)
             url = ("https://t.me/%s/%s" % (handle, iid) if plat == "tg"
                    else "https://x.com/%s/status/%s" % (handle, iid))
             okk, msg = R.bark_push(CFG, "⚡ 抢发 · %s" % name, body,
@@ -1740,7 +1909,11 @@ def main():
     print("=" * 56)
 
     total = 0
+    # 顺序有讲究：金十必须排在抢发前面。
+    # 抢发每条都要拿金十量「中文圈跟没跟进」，先跑它还能顺手把数据抓一次，
+    # 后面直接吃缓存 —— 反过来就是每轮多 3 个请求、多花 2 秒。
     for name, fn in (("日历", cal_round), ("新闻", news_round),
+                     ("金十", jin10_round),
                      ("8-K", edgar_round), ("抢发", squawk_round),
                      ("大V", kol_round), ("特别关注", vip_round),
                      ("手动", demo_round)):
