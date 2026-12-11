@@ -126,6 +126,33 @@ st2 = {}
 n2 = PW.watch(st2, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
 chk("首轮只建基线、不推送", n2 == 0 and st2.get("pw_ready") is True, n2)
 
+print("\n七、BTC/ETH 同向 → 合成一条（实测九成行情是同一波，各响一次等于刷屏）")
+sent2 = []
+R.bark_push = lambda *a, **k: (sent2.append((a[1], a[2])), (True, ""))[1]
+
+PW.klines = lambda sym, **kw: mk(flat_then(101.3), vol=6.0)      # 两个品种都向上冲
+st7 = {"pw_ready": True, "pw_cool": {}}
+n7 = PW.watch(st7, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("同向只推 1 条（不是 2 条）", n7 == 1, "实际 %d 条" % n7)
+chk("标题合并成 BTC+ETH", bool(sent2) and "BTC+ETH" in sent2[0][0], sent2[0][0] if sent2 else None)
+chk("正文点出另一个品种也同向", bool(sent2) and "另外" in sent2[0][1],
+    sent2[0][1][-60:] if sent2 else None)
+chk("两个品种都进了冷却（下轮不再重复推）",
+    len([k for k in st7.get("pw_cool", {}) if "BTCUSDT" in k or "ETHUSDT" in k]) >= 2,
+    st7.get("pw_cool"))
+
+print("\n八、方向相反 → 必须分开推 2 条")
+sent3 = []
+R.bark_push = lambda *a, **k: (sent3.append(a[1]), (True, ""))[1]
+def _mk2(sym, **kw):
+    if sym == "BTCUSDT":
+        return mk(flat_then(101.3), vol=6.0)                       # 上冲
+    return mk([100.0] * 19 + [98.9, 98.8, 98.7], vol=6.0)          # 下砸
+PW.klines = _mk2
+st8 = {"pw_ready": True, "pw_cool": {}}
+n8 = PW.watch(st8, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("一上一下 → 推 2 条", n8 == 2, "实际 %d 条" % n8)
+
 print("\n" + "=" * 50)
 print("  盯盘自检：%d 通过 / %d 失败" % (OK, FAIL))
 print("=" * 50)

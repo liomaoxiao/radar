@@ -191,6 +191,8 @@ def watch(st, cfg, seconds=240, step=12, log=print):
 
     while time.time() < end:
         rounds += 1
+        # 本轮先攒着不发：BTC 和 ETH 九成时候是同一波行情，各响一次等于刷屏。
+        batch = []
         for sym in SYMS:
             try:
                 # 要 300 根（5 小时）：启动判定要看 4 小时有没有横着
@@ -212,28 +214,55 @@ def watch(st, cfg, seconds=240, step=12, log=print):
                 key = "%s|%s|%s" % (sym, ev["kind"], ev["dir"])
                 if cool.get(key, 0) <= now:
                     title, body = compose(sym, ev)
-                    lvl = "timeSensitive" if ev["level"] == 2 else "active"
-                    snd = "alarm" if ev["level"] == 2 else "bell"
-                    ok, msg = R.bark_push(cfg, title, body, lvl, snd, "行情", None, False)
-                    cool[key] = now + COOL_SEC
-                    log("  [盯盘] %s %s -> %s" % (sym, ev["kind"], "成功" if ok else str(msg)[:40]))
-                    if ok:
-                        pushed += 1
+                    batch.append({
+                        "kind": ev["kind"], "dir": ev["dir"], "level": ev["level"],
+                        "sym": sym, "title": title, "body": body, "key": key,
+                        "amp": abs(ev.get("r3") or ev.get("r15") or 0), "tag": "行情",
+                    })
 
             # ② 平静后启动 / 回踩：要看 4 小时，用完整 K 线
             try:
                 for be in BO.check(sym, ks, st):
-                    lvl = "timeSensitive" if be["level"] == 2 else "active"
-                    snd = "alarm" if be["level"] == 2 else "bell"
-                    ok, msg = R.bark_push(cfg, be["title"], be["body"], lvl, snd,
-                                          "启动", None, False)
-                    log("  [盯盘] %s %s -> %s" % (sym, be["kind"],
-                                                  "成功" if ok else str(msg)[:40]))
-                    if ok:
-                        pushed += 1
+                    batch.append({
+                        "kind": be["kind"], "dir": be["dir"], "level": be["level"],
+                        "sym": sym, "title": be["title"], "body": be["body"],
+                        "key": "%s|%s|%s" % (sym, be["kind"], be["dir"]),
+                        "amp": abs(be.get("move") or 0), "tag": "启动",
+                    })
             except Exception:
                 import traceback
                 log("  [启动] 异常：%s" % traceback.format_exc()[-300:])
+
+        # ---------- 统一发送：同 kind 同方向的多品种合成一条 ----------
+        groups = {}
+        for it in batch:
+            # 回踩不合并：每个品种进场价/止损都不一样，合并会误导
+            gk = (it["kind"], it["sym"]) if it["kind"] == "回踩" else (it["kind"], it["dir"])
+            groups.setdefault(gk, []).append(it)
+        for gk, items in groups.items():
+            items.sort(key=lambda x: -x["amp"])
+            main = items[0]
+            title, body = main["title"], main["body"]
+            if len(items) > 1:
+                nm_main = NAME.get(main["sym"], main["sym"])
+                nm_all = "+".join(NAME.get(i["sym"], i["sym"]) for i in items)
+                title = title.replace(nm_main, nm_all, 1)
+                body += "\n另外 " + " · ".join(
+                    "%s 同向，%.2f%%" % (NAME.get(o["sym"], o["sym"]), o["amp"])
+                    for o in items[1:]) + "（同步行情，一起看）"
+            lvl = "timeSensitive" if main["level"] == 2 else "active"
+            snd = "alarm" if main["level"] == 2 else "bell"
+            ok, msg = R.bark_push(cfg, title, body, lvl, snd, main["tag"], None, False)
+            now2 = time.time()
+            for it in items:
+                cool[it["key"]] = now2 + COOL_SEC
+            log("  [盯盘] %s %s%s -> %s"
+                % ("+".join(i["sym"] for i in items), main["kind"],
+                   "（合并 %d 个品种）" % len(items) if len(items) > 1 else "",
+                   "成功" if ok else str(msg)[:40]))
+            if ok:
+                pushed += 1
+
         st["pw_cool"] = {k: v for k, v in cool.items() if v > time.time()}
         time.sleep(step)
 
