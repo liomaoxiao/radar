@@ -116,6 +116,12 @@ VIP_GAP_SILENT = 2 * 3600  # 断这么久才恢复的，只报「回来了」，
 # 判据看时间不看条数 —— 低频号 3 条也是积压，高频号 20 条可能才一小时。
 VIP_BACKLOG_MAX = 2       # 认定是积压时，一轮只补最新这几条
 VIP_BACKLOG_AGE = 3 * 3600
+# 推过的推文 ID，最近这么多个。这是最后一道防线：
+# 不管水位怎么跳、源怎么翻，同一条推文这辈子只推一次。
+# 2026-12-11 加：那天 afternoon 同一个 ID 每 5 分钟推一遍，就是水位在
+# 「新鲜源 / 滞后源」之间来回被拽导致的。
+VIP_SENT_MAX = 200
+VIP_FLOOR_FILE = os.path.join(HERE, "VIP_FLOOR")
 VIP_FAIL_ROUNDS = 12      # 连续 12 轮（约 50 分钟）抓不到推文 → 推一条断线提醒
 VIP_FAIL_COOLDOWN = 6 * 3600   # 同一个故障 6 小时内只提醒一次，不刷屏
 
@@ -1088,16 +1094,44 @@ def vip_round(st):
 
     base = int(st.get("vip_max_id") or 0)
     now_ts = int(time.time())
+    # 地板：仓库根目录 VIP_FLOOR 里写一个推文 ID，小于等于它的一律不再推。
+    # 为什么需要：state.json 存在 Actions 缓存里，改代码碰不到它。
+    # 水位被「滞后源」拽回去之后，光靠改代码没法把已经推过的那几条补进
+    # vip_sent —— 那就得再被推一遍。这个文件就是用来手工钉住「到此为止」的。
+    if os.path.exists(VIP_FLOOR_FILE):
+        try:
+            floor = int(open(VIP_FLOOR_FILE, encoding="utf-8").read().strip() or 0)
+        except Exception:
+            floor = 0
+        if floor > base:
+            print("  [特别关注] 地板 %d 高于水位 %d，按地板算" % (floor, base))
+            base = floor
+            st["vip_max_id"] = str(floor)
+    # 推过的 ID（最近 VIP_SENT_MAX 个）—— 防重推的最后一道防线
+    sent = [str(x) for x in (st.get("vip_sent") or [])]
+    sent_set = set(sent)
 
-    # 水位比「当前最新的一条」还大，只有一种可能：它坏了。
-    # 之前走 jina markdown 时从正文里抠出来的 id 偶尔是错的（抓到别的数字），
-    # 存进 state 就成了一个永远追不上的水位 —— 后果是新推一条都推不出来，
-    # 而且是静默的（日志只会显示「待推 0 条」）。发现就当场重置。
+    # 水位比「这一轮看到的最新一条」还大，有两种可能：
+    #   ① 这个源本身滞后 —— gql 给的是「热门时间线」，最新停在几个月前的置顶帖；
+    #   ② 水位真的存坏了。
+    # 原来的处理是一律判成 ②：「重置为最新」。结果碰上 ① 就把水位往回拽，
+    # 下一轮换成新鲜源，那几条「最新的」又被当成新的推一遍 —— 5 分钟循环一次，
+    # 手机被同一条推文刷屏（2026-12-11 就是这样）。
+    # 现在的处理：水位不动，本轮当「没有新推」，只记次数。
     if base > top:
-        print("  [特别关注] 水位 %d 比最新推 %d 还大，判定存坏了，重置为最新"
-              % (base, top))
+        n_old = int(st.get("vip_old_src") or 0) + 1
+        st["vip_old_src"] = n_old
+        if n_old < 12:
+            print("  [特别关注] 水位 %d 比这一轮最新 %d 还大 —— 源滞后（第 %d 次），本轮跳过"
+                  % (base, top, n_old))
+            return 0
+        # 连续 12 轮（约 1 小时）都这样，才怀疑水位真坏了。
+        # 即便如此也不会重推 —— 推过的 ID 全在 vip_sent 里。
+        print("  [特别关注] 连续 %d 轮源都滞后，把水位拉回到 %d 重新对齐"
+              % (n_old, top))
         base = top
         st["vip_max_id"] = str(top)
+    st["vip_old_src"] = 0
 
     print("  [特别关注] 共 %d 条（ID %d~%d），水位 %d，待推 %d 条"
           % (len(ids), ids[0][0], top, base,
@@ -1126,13 +1160,20 @@ def vip_round(st):
     # 积压保护：待推一大坨、而且最老那条已经是几小时前的
     # → 这不是「刚断了一会」，是水位本身坏了（或者刚接上正确的数据源）。
     # 只补最新两条，其余算过期直接跳过，不刷屏。
-    pending = [(iid, p) for iid, p in ids if iid > base and str(iid) not in skip]
+    pending = [(iid, p) for iid, p in ids
+               if iid > base and str(iid) not in skip and str(iid) not in sent_set]
     if len(pending) > VIP_BACKLOG_MAX:
         oldest = pending[0][1].get("ts") or 0
         if oldest and (now_ts - oldest / 1000) > VIP_BACKLOG_AGE:
             dropped = len(pending) - VIP_BACKLOG_MAX
             base = pending[-VIP_BACKLOG_MAX - 1][0]
             st["vip_max_id"] = str(base)
+            # 丢掉的那些也记进「推过」，否则水位一旦被往回拽，它们会原地复活
+            for iid, _ in pending[:dropped]:
+                if str(iid) not in sent_set:
+                    sent_set.add(str(iid))
+                    sent.append(str(iid))
+            st["vip_sent"] = sent[-VIP_SENT_MAX:]
             print("  [特别关注] 积压 %d 条，最老的已是 %.1f 小时前 —— "
                   "只补最新 %d 条，其余 %d 条算过期（水位 %d）"
                   % (len(pending), (now_ts - oldest / 1000) / 3600,
@@ -1143,6 +1184,12 @@ def vip_round(st):
             continue                       # 旧推 / 置顶帖，跳过
         if str(iid) in skip:
             base = iid                     # 演示时推过了：不重复，但水位照样前进
+            if str(iid) not in sent_set:
+                sent_set.add(str(iid))
+                sent.append(str(iid))
+            continue
+        if str(iid) in sent_set:
+            base = iid                     # 之前推过（水位被拽回去过）：绝不重推
             continue
         if pushed >= VIP_MAX_PUSH:
             break                          # 剩下的留给下一轮，不丢
@@ -1165,8 +1212,12 @@ def vip_round(st):
             break
         pushed += 1
         base = iid                         # 只按「成功推过的」推进水位
+        sent_set.add(str(iid))
+        sent.append(str(iid))
+        st["vip_sent"] = sent[-VIP_SENT_MAX:]
 
     st["vip_max_id"] = str(base)
+    st["vip_sent"] = sent[-VIP_SENT_MAX:]
     return pushed
 
 

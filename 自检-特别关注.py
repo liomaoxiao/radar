@@ -136,6 +136,11 @@ G.jina_posts_multi = lambda handle, timeout=20, targets=None: (CUR[0], "mock")
 # 不然自检会真的去打 r.jina.ai，跑一次要等半分钟还看天气。
 G.twitter_posts = lambda handle, timeout=45, md_fallback=True, **kw: (CUR[0], "mock")
 
+# 仓库根目录有生产用的 VIP_FLOOR（钉住一个真实推文 ID），
+# 自检里用的都是合成 ID，全都比它小 —— 不屏蔽的话每个用例都会被地板挡住。
+# 9.9 单独指到临时文件去测地板本身。
+G.VIP_FLOOR_FILE = os.path.join(HERE, "_no_such_floor")
+
 
 def state():
     return {"news_seen": [], "kol_seen": [], "cal_done": [],
@@ -294,10 +299,13 @@ CUR[0] = [post(2130000000000000001), post(2130000000000000002)]
 n = G.vip_round(st)
 ck(n == 2 and len(PUSHES) == 2, "断 5 分钟恢复：正常补发（实际 %d）" % n)
 
-# ---- 9.7 水位存坏了（比最新推还大）：必须自愈，不能永远静默 ----
+# ---- 9.7 水位虚高（比最新推还大）：先别动，别被滞后源来回拽 ----
 # 这个坑是真实踩到的：jina 时代从正文里抠出来的 id 偶尔是错的，
 # 存进 state 就成了一个永远追不上的水位 —— 之后每轮都是「待推 0 条」，
 # 日志看起来一切正常，实际一条都不会推。这是最难发现的一类失败。
+# 但「一看见就重置」同样是坑：滞后源（gql 只给热门时间线）每轮都会让
+# 水位看起来「虚高」，重置它等于把已经推过的又推一遍。所以改成
+# 「先不动 + 记账，连续 12 轮才重新对齐」。
 st = state()
 st["vip_ready"] = True
 st["vip_max_id"] = "9999999999999999999"
@@ -305,14 +313,69 @@ st["vip_last_ok"] = int(time.time()) - 60
 PUSHES.clear()
 CUR[0] = [post(2130000000000000001), post(2130000000000000002)]
 n = G.vip_round(st)
-ck(st["vip_max_id"] == "2130000000000000002", "水位虚高被重置为最新一条")
-ck(n == 0, "重置那轮不补发（避免一次炸一堆，实际 %d 条）" % n)
+ck(n == 0, "水位虚高：本轮不推（实际 %d 条）" % n)
+ck(st["vip_max_id"] == "9999999999999999999",
+   "水位虚高：不往下拽（旧版就是这里被拽回去的）")
+ck(st.get("vip_old_src") == 1, "记下「源比水位旧」的次数")
+
+for _ in range(11):
+    G.vip_round(st)
+ck(st["vip_max_id"] == "2130000000000000002",
+   "连续 12 轮才重新对齐（实际 %s）" % st["vip_max_id"])
+ck(len(PUSHES) == 0, "重新对齐那轮也不补发（实际 %d 条）" % len(PUSHES))
 
 # 下一轮他真的发了新推 -> 必须能推出来
 CUR[0] = [post(2130000000000000002), post(2130000000000000003, "新的一条")]
 PUSHES.clear()
 n = G.vip_round(st)
-ck(n == 1 and len(PUSHES) == 1, "重置后新推能正常推出（实际 %d）" % n)
+ck(n == 1 and len(PUSHES) == 1, "对齐后新推能正常推出（实际 %d）" % n)
+
+# ---- 9.8 源在「新鲜」和「滞后」之间来回翻：同一条推只能响一次 ----
+# 真实故障（2026-12-11）：gql 给的是热门时间线，最新停在 8 月置顶帖；
+# RSC/syndication 偶尔吐几条真推。两边的「最新 ID」差三个月，
+# 水位被拽下去又抬上来，同两条推每 5 分钟推一遍，手机被刷屏。
+st = state()
+st["vip_ready"] = True
+st["vip_max_id"] = "2091778918810612183"      # 卡在 8 月置顶帖
+st["vip_last_ok"] = int(time.time()) - 60
+PUSHES.clear()
+PIN = post(2091778918810612183, "8 月的置顶帖",
+           ts=int((time.time() - 86400 * 90) * 1000))
+FRESH2 = [post(2131208354546815160, "真·新推 A", ts=int((time.time() - 600) * 1000)),
+          post(2131209836625039560, "真·新推 B", ts=int((time.time() - 60) * 1000))]
+STALE = [PIN] + [post(2090000000000000000 + i, "旧的热门", ts=int((time.time() - 86400 * 30) * 1000))
+                 for i in range(102)]
+for _ in range(4):
+    CUR[0] = FRESH2 + [PIN]          # 新鲜源
+    G.vip_round(st)
+    CUR[0] = STALE                   # 滞后源（gql）
+    G.vip_round(st)
+ck(len(PUSHES) == 2, "来回翻 4 轮，同两条只推一次（实际 %d 次）" % len(PUSHES))
+ck(st["vip_max_id"] == "2131209836625039560", "水位停在新推上，没被拽回去")
+
+# ---- 9.9 地板文件：手工钉住「到此为止」 ----
+# 为什么要它：state.json 在 Actions 缓存里，改代码碰不到。
+# 水位被拽回去过一次，不钉地板就得再被推一遍。
+import tempfile
+fl = tempfile.NamedTemporaryFile("w", delete=False, suffix=".floor")
+fl.write("2131209836625039560\n")
+fl.close()
+_old_floor = G.VIP_FLOOR_FILE
+G.VIP_FLOOR_FILE = fl.name
+st = state()
+st["vip_ready"] = True
+st["vip_max_id"] = "2091778918810612183"
+st["vip_last_ok"] = int(time.time()) - 60
+PUSHES.clear()
+CUR[0] = FRESH2 + [PIN]
+G.vip_round(st)
+ck(len(PUSHES) == 0, "地板以上没有新推 → 一条都不推（实际 %d）" % len(PUSHES))
+ck(st["vip_max_id"] == "2131209836625039560", "地板被写进水位")
+CUR[0] = [post(2131300000000000000, "地板之后的第一条真推")]
+n = G.vip_round(st)
+ck(n == 1, "地板之后的真新推照常推（实际 %d）" % n)
+G.VIP_FLOOR_FILE = _old_floor
+os.unlink(fl.name)
 
 # ---- 10. main 确实挂上了这一环 ----
 src = open(os.path.join(HERE, "gh_radar.py"), "r", encoding="utf-8").read()
