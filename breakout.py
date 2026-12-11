@@ -105,20 +105,18 @@ def check(sym, ks, st):
                       "peak": cur, "peak_at": now, "t0": now,
                       "amp": abs(cur - edge) / edge * 100,
                       "move": m["move"], "eff": m["eff"], "vx": m["vx"]})
-            quiet = ("前 1 小时只在 %.2f%% 里磨" % m["width"]) if m["width"] < 1.0 \
-                else ("前 1 小时区间 %.2f%%" % m["width"])
             out.append({
                 "kind": "爆发", "dir": d, "level": 2 if hot else 1,
                 "title": "%s %s %s %.2f%%（10分钟）"
                          % ("🚨" if hot else ("🚀" if d > 0 else "🔻"), nm,
                             "急拉" if d > 0 else "急砸", abs(m["move"])),
-                "body": ("%s → %s\n"
-                         "%s，现在 %s 分钟走了 %.2f%%\n"
-                         "量能 %.1f× 常态 · 效率 %.2f（越接近 1 越是单边，不是来回震）\n"
+                "body": ("现价 %s · 前 1 小时%s %s（区间 %.2f%%）\n"
+                         "10 分钟走了 %.2f%% · 量能 %.1f× · 效率 %.2f\n"
+                         "（效率越接近 1 越是单边，来回震的只有 0.2~0.3）\n"
                          "别追高。等回踩 %.0f~%.0f%% 我再叫你。"
-                         % (_fmt(cur - (cur - m["hi"] if d > 0 else m["lo"])),
-                            _fmt(cur), quiet, m["bars"], abs(m["move"]),
-                            m["vx"], m["eff"],
+                         % (_fmt(cur), "上沿" if d > 0 else "下沿",
+                            _fmt(m["hi"] if d > 0 else m["lo"]), m["width"],
+                            abs(m["move"]), m["vx"], m["eff"],
                             PULL_MIN * 100, PULL_MAX * 100)),
             })
         return out
