@@ -1,0 +1,132 @@
+# -*- coding: utf-8 -*-
+"""盯盘模块自检 —— 阈值、插针识别、冷却、文案。
+
+重点不是「跑通」，而是「判对」：把不该推的推了，人会麻木；
+该推的没推，等于白做。所以每条断言都对着一个真实场景。
+"""
+import sys
+import time
+
+import price_watch as PW
+
+OK = FAIL = 0
+
+
+def chk(name, cond, extra=""):
+    global OK, FAIL
+    if cond:
+        OK += 1
+        print("  ✓ %s" % name)
+    else:
+        FAIL += 1
+        print("  ✗ %s  %s" % (name, extra))
+
+
+def mk(closes, vol=1.0, last_wick=None):
+    """造 22 根 1 分钟 K 线。
+
+    最后一根的时间设成「刚好走完」（now-60s），这样量能倍率不会被
+    「正在走的那根只成交了 10 秒」放大，测试结果才稳定。
+    """
+    now = int(time.time() * 1000)
+    ks = []
+    n = len(closes)
+    for i, c in enumerate(closes):
+        t = now - (n - i) * 60000
+        o = closes[i - 1] if i else c
+        h = max(o, c)
+        l = min(o, c)
+        ks.append({"t": t, "o": o, "h": h, "l": l, "c": c, "v": vol})
+    if last_wick:
+        ks[-1]["h"], ks[-1]["l"] = last_wick
+    return ks
+
+
+def flat_then(last_c, pre=100.0, n=22):
+    """前 n-1 根平盘，最后一根到 last_c。这样 ks[-4] 正好是 pre。"""
+    return [pre] * (n - 1) + [last_c]
+
+
+T24 = {"chg": -3.2, "high": 48000.0, "low": 46000.0, "last": 46700.0}
+
+print("一、判据")
+ev = PW.judge(mk(flat_then(100.0)), T24)
+chk("平盘不推", ev is None, ev)
+
+ev = PW.judge(mk(flat_then(100.2)), T24)
+chk("0.2% 日常波动不推", ev is None, ev)
+
+ev = PW.judge(mk(flat_then(100.8)), T24)
+chk("0.8% 不推（一天 5 次，推了会麻木）", ev is None, ev)
+
+ev = PW.judge(mk(flat_then(101.3)), T24)
+chk("1.3% 判急动", ev and ev["kind"] == "急动" and ev["dir"] == 1, ev)
+
+ev = PW.judge(mk(flat_then(98.7)), T24)
+chk("1.3% 下跌判急跌方向", ev and ev["kind"] == "急动" and ev["dir"] == -1, ev)
+
+ev = PW.judge(mk(flat_then(102.3)), T24)
+chk("2.3% 判暴动 + 闹钟级", ev and ev["kind"] == "暴动" and ev["level"] == 2, ev)
+
+print("二、插针（振幅大但收回来）")
+ks = mk(flat_then(100.1))
+ks[-1]["h"], ks[-1]["l"] = 101.6, 99.9
+ev = PW.judge(ks, T24)
+chk("振幅 1.7% 收回 0.1% → 判插针", ev and ev["kind"] == "插针", ev)
+chk("插针不按方向推（dir=0）", ev and ev["dir"] == 0, ev)
+
+ks2 = mk(flat_then(101.5))
+ks2[-1]["h"], ks2[-1]["l"] = 101.6, 99.9
+ev2 = PW.judge(ks2, T24)
+chk("振幅大但收在高位 → 不算插针，算急涨", ev2 and ev2["kind"] == "急动", ev2)
+
+print("三、加速（3 分钟没动，15 分钟动了）")
+# 前面 7 根在 97.4，之后爬到 100，最后 3 分钟基本平 —— 这才是「慢涨积累」
+cl = [97.4] * 7 + [100.0] * 14 + [100.1]
+ev = PW.judge(mk(cl), T24)
+chk("15 分钟 2.8% 判加速", ev and ev["kind"] == "加速", ev)
+chk("加速时 3 分钟幅度很小（不是急动）", ev and abs(ev["r3"]) < 0.5, ev and ev["r3"])
+
+print("四、量能")
+ks = mk(flat_then(101.3), vol=1.0)
+ks[-1]["v"] = 5.0
+ev = PW.judge(ks, T24)
+chk("放量 5× 能算出来", ev and 4.0 < ev["volx"] < 6.0, ev and ev["volx"])
+
+print("五、文案")
+title, body = PW.compose("BTCUSDT", {
+    "kind": "急动", "dir": -1, "r3": -1.42, "r15": -1.9, "wick": 0.2,
+    "volx": 4.8, "cur": 46036.0, "t24": T24})
+chk("标题带方向与幅度", "急跌" in title and "1.42" in title, title)
+chk("正文带量能", "量能" in body and "4.8" in body, body)
+chk("正文带 24h 涨跌", "24h" in body, body)
+chk("下跌时给「距低点」而不是高点", "低点" in body, body)
+
+title2, body2 = PW.compose("BTCUSDT", {
+    "kind": "插针", "dir": 0, "r3": 0.1, "r15": 0.1, "wick": 1.7,
+    "volx": 2.0, "cur": 46700.0, "t24": T24})
+chk("插针文案明确说「不是趋势」", "不是趋势" in body2, body2)
+
+print("六、watch 循环与冷却")
+PW.klines = lambda sym, **kw: mk(flat_then(101.3), vol=6.0)
+PW.ticker24 = lambda sym, **kw: T24
+sent = []
+import radar_core as R
+R.bark_push = lambda *a, **k: (sent.append(a[1]), (True, ""))[1]
+
+_orig_syms = PW.SYMS
+PW.SYMS = ("BTCUSDT",)          # 只看一个标的，免得 ETH 那条混进计数
+st = {"pw_ready": True, "pw_cool": {}}
+n = PW.watch(st, {"bark_key": "x"}, seconds=3, step=1, log=lambda *a: None)
+chk("同一波异动只推 1 条（冷却生效）", n == 1, "实际 %d 条" % n)
+chk("冷却表写进了 state", bool(st.get("pw_cool")), st.get("pw_cool"))
+PW.SYMS = _orig_syms
+
+st2 = {}
+n2 = PW.watch(st2, {"bark_key": "x"}, seconds=1, step=1, log=lambda *a: None)
+chk("首轮只建基线、不推送", n2 == 0 and st2.get("pw_ready") is True, n2)
+
+print("\n" + "=" * 50)
+print("  盯盘自检：%d 通过 / %d 失败" % (OK, FAIL))
+print("=" * 50)
+sys.exit(1 if FAIL else 0)

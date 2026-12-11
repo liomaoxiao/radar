@@ -1936,6 +1936,22 @@ def main():
 
     print("--- 本轮推送 %d 条，用时 %.1f 秒 ---" % (total, time.time() - t0))
 
+    # ---------- 盯盘：把末尾那几分钟白等变成实时窗口 ----------
+    # 放在所有通道之后：它要占掉几分钟，不能把新闻/金十挤掉。
+    # 延迟从「5 分钟一轮」降到十几秒，靠的是 workflow 末尾本来就有一段
+    # 用来压节奏的空等 —— 那段时间原来什么都没干。
+    if os.environ.get("PRICE_WATCH", "1") != "0":
+        try:
+            import price_watch as PW
+            total += PW.watch(
+                st, CFG,
+                seconds=int(os.environ.get("PW_SECONDS", "225")),
+                step=int(os.environ.get("PW_STEP", "12")),
+                log=print) or 0
+            save_state(st)
+        except Exception:
+            print("  [盯盘] 异常：\n%s" % traceback.format_exc()[-400:])
+
     if total > 0:
         st["last_alert"] = int(time.time())
         save_state(st)
