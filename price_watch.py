@@ -41,6 +41,8 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+import breakout as BO
+
 BASE = "https://data-api.binance.vision"
 SYMS = ("BTCUSDT", "ETHUSDT")
 NAME = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
@@ -191,7 +193,8 @@ def watch(st, cfg, seconds=240, step=12, log=print):
         rounds += 1
         for sym in SYMS:
             try:
-                ks = klines(sym)
+                # 要 300 根（5 小时）：启动判定要看 4 小时有没有横着
+                ks = klines(sym, limit=300)
             except Exception as e:
                 log("  [盯盘] %s 取价失败 %s" % (sym, str(e)[:50]))
                 continue
@@ -203,20 +206,34 @@ def watch(st, cfg, seconds=240, step=12, log=print):
                     except Exception:
                         t24_cache.setdefault(s2, {})
                 t24_at = now
-            ev = judge(ks, t24_cache.get(sym) or {})
-            if not ev:
-                continue
-            key = "%s|%s|%s" % (sym, ev["kind"], ev["dir"])
-            if cool.get(key, 0) > now:
-                continue
-            title, body = compose(sym, ev)
-            lvl = "timeSensitive" if ev["level"] == 2 else "active"
-            snd = "alarm" if ev["level"] == 2 else "bell"
-            ok, msg = R.bark_push(cfg, title, body, lvl, snd, "行情", None, False)
-            cool[key] = now + COOL_SEC
-            log("  [盯盘] %s %s -> %s" % (sym, ev["kind"], "成功" if ok else str(msg)[:40]))
-            if ok:
-                pushed += 1
+            # ① 急动 / 插针：只看最后 20 分钟
+            ev = judge(ks[-22:], t24_cache.get(sym) or {})
+            if ev:
+                key = "%s|%s|%s" % (sym, ev["kind"], ev["dir"])
+                if cool.get(key, 0) <= now:
+                    title, body = compose(sym, ev)
+                    lvl = "timeSensitive" if ev["level"] == 2 else "active"
+                    snd = "alarm" if ev["level"] == 2 else "bell"
+                    ok, msg = R.bark_push(cfg, title, body, lvl, snd, "行情", None, False)
+                    cool[key] = now + COOL_SEC
+                    log("  [盯盘] %s %s -> %s" % (sym, ev["kind"], "成功" if ok else str(msg)[:40]))
+                    if ok:
+                        pushed += 1
+
+            # ② 平静后启动 / 回踩：要看 4 小时，用完整 K 线
+            try:
+                for be in BO.check(sym, ks, st):
+                    lvl = "timeSensitive" if be["level"] == 2 else "active"
+                    snd = "alarm" if be["level"] == 2 else "bell"
+                    ok, msg = R.bark_push(cfg, be["title"], be["body"], lvl, snd,
+                                          "启动", None, False)
+                    log("  [盯盘] %s %s -> %s" % (sym, be["kind"],
+                                                  "成功" if ok else str(msg)[:40]))
+                    if ok:
+                        pushed += 1
+            except Exception:
+                import traceback
+                log("  [启动] 异常：%s" % traceback.format_exc()[-300:])
         st["pw_cool"] = {k: v for k, v in cool.items() if v > time.time()}
         time.sleep(step)
 
