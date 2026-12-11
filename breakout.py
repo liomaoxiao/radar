@@ -113,6 +113,7 @@ def check(sym, ks, st):
                       "move": m["move"], "eff": m["eff"], "vx": m["vx"]})
             out.append({
                 "kind": "爆发", "dir": d, "level": 2 if hot else 1,
+                "move": m["move"], "eff": m["eff"], "vx": m["vx"],
                 "title": "%s %s %s %.2f%%（10分钟）"
                          % ("🚨" if hot else ("🚀" if d > 0 else "🔻"), nm,
                             "急拉" if d > 0 else "急砸", abs(m["move"])),
